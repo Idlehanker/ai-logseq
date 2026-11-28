@@ -30,6 +30,11 @@
 (defonce *pending-remote-session (atom nil))
 (defonce ^:private *repo-generations (atom {}))
 
+;; Invoked with the repo after a dead db-worker is replaced by a new process.
+;; The running app installs a hook that starts sync on that worker. Left nil
+;; when nothing has installed one.
+(defonce *on-db-worker-replaced (atom nil))
+
 (declare <ensure-remote-impl!)
 
 (defn- clear-remote-runtime!
@@ -216,7 +221,12 @@
                 (clear-remote-runtime!)
                 (p/let [client (<ensure-remote-impl! repo {:only-if-current? true})]
                   (when client
-                    (log/info :event :db-worker-runtime-recovered :repo repo :worker :replaced))
+                    (log/info :event :db-worker-runtime-recovered :repo repo :worker :replaced)
+                    ;; The previous worker's last broadcast can leave :rtc-lock
+                    ;; set, so the UI stays Online after that process is gone.
+                    (state/set-state! :rtc/state false :nested-path :rtc-lock)
+                    (when-let [on-replaced @*on-db-worker-replaced]
+                      (on-replaced repo)))
                   client))
               (skip! :runtime-changed))))))))
 

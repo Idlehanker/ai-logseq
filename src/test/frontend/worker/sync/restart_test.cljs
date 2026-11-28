@@ -113,6 +113,69 @@
                     (platform/set-platform! prev-platform))
                   (done)))))))
 
+(deftest start-stop-before-start-reconnects-an-open-socket-test
+  (async done
+         (let [repo "open-socket-repo"
+               graph-id "graph-1"
+               prev-client @worker-state/*db-sync-client
+               prev-config @worker-state/*db-sync-config
+               prev-platform (try
+                               (platform/current)
+                               (catch :default _ nil))
+               connect-calls (atom 0)
+               open-ws #js {:readyState 1
+                            :close (fn [] nil)}
+               open-client {:repo repo
+                            :graph-id graph-id
+                            :ws open-ws
+                            :ws-state (atom :open)
+                            :online-users (atom [])
+                            :pending-pull-since (atom 6)
+                            :pending-pull-sent-at (atom 1)
+                            :reconnect (atom {:attempt 0 :timer nil})
+                            :stale-kill-timer (atom nil)}]
+           (reset! worker-state/*db-sync-config {:ws-url "wss://sync.example.test/sync/%s"})
+           (reset! worker-state/*db-sync-client open-client)
+           (platform/set-platform!
+            {:env {:runtime :node}
+             :storage {}
+             :kv {}
+             :broadcast {}
+             :websocket {:connect (fn [_url]
+                                    (swap! connect-calls inc)
+                                    #js {:readyState 0
+                                         :close (fn [] nil)})}
+             :crypto {}
+             :timers {}
+             :sqlite {}})
+           (-> (p/with-redefs [worker-state/get-client-ops-conn (fn [_repo] true)
+                               client-op/get-local-tx (fn [_repo] 6)
+                               client-op/get-pending-local-tx-count (fn [_repo] 0)
+                               client-op/get-unpushed-asset-ops-count (fn [_repo] 0)
+                               client-op/get-all-asset-ops (fn [_repo] [])
+                               client-op/get-local-checksum (fn [_repo] nil)
+                               client-op/get-graph-uuid (fn [_repo] graph-id)
+                               client-op/update-graph-uuid (fn [_repo _graph-id] nil)
+                               sync-util/get-graph-id (fn [_repo] graph-id)
+                               sync/<resolve-ws-token (fn [] (p/resolved "token"))
+                               shared-service/broadcast-to-clients! (fn [& _] nil)]
+                 (sync/start! repo {:stop-before-start? true}))
+               (p/then
+                (fn [_]
+                  (is (= 1 @connect-calls)
+                      "Start sync closes the open socket and connects again")
+                  (is (nil? @(:pending-pull-since open-client)))))
+               (p/catch
+                (fn [error]
+                  (is false (str "unexpected error: " error))))
+               (p/finally
+                (fn []
+                  (reset! worker-state/*db-sync-client prev-client)
+                  (reset! worker-state/*db-sync-config prev-config)
+                  (when prev-platform
+                    (platform/set-platform! prev-platform))
+                  (done)))))))
+
 (deftest stale-loop-marks-non-open-ws-closed-test
   (let [broadcasts (atom [])
         clear-interval-calls (atom [])

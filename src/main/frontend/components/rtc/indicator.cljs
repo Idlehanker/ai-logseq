@@ -235,14 +235,13 @@
                rtc-state (assoc :rtc-state rtc-state))
              pprint/pprint
              with-out-str)]])
-     (when-not (= rtc-state :open)
-       [:div.mt-4
-        (shui/button {:variant :default
-                      :size :sm
-                      :on-click (fn []
-                                  (rtc-handler/<rtc-start! (state/get-current-repo)
-                                                           {:stop-before-start? true}))}
-                     (t :sync/start-sync))])]))
+     [:div.mt-4
+      (shui/button {:variant :default
+                    :size :sm
+                    :on-click (fn []
+                                (rtc-handler/<rtc-start! (state/get-current-repo)
+                                                         {:stop-before-start? true}))}
+                   (t :sync/start-sync))]]))
 
 (hsx/defc indicator
   []

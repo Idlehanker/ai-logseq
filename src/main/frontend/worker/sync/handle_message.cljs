@@ -105,7 +105,35 @@
   [value context]
   (sync-transport/parse-transit fail-fast value context))
 
-(defn- request-pull!
+(def pull-reply-timeout-ms
+  "A pull with no reply after this long is sent again. The socket can stay open
+  while the reply is lost; without a retry, :pending-pull-since blocks every
+  later pull from the same t and local-tx never catches remote-tx."
+  30000)
+
+(defn now-ms
+  []
+  (js/Date.now))
+
+(declare request-pull!)
+
+(defn- schedule-pull-reply-check!
+  "Sends `since` again when that pull is still unanswered. Covers a graph that
+  receives no later `changed` to ask for the pull."
+  [client since sent-at]
+  (let [timer (js/setTimeout
+               (fn []
+                 (when (and (= since (some-> (:pending-pull-since client) deref))
+                            (= sent-at (some-> (:pending-pull-sent-at client) deref)))
+                   (request-pull! client since)))
+               pull-reply-timeout-ms)]
+    ;; A node worker must be allowed to exit while this check is pending.
+    (when (fn? (some-> timer .-unref))
+      (.unref timer))))
+
+(defn request-pull!
+  "Sends one pull from `since`. A second request for the same t is dropped until
+  pull/ok, unless the first reply has been missing for pull-reply-timeout-ms."
   [client since]
   (when (and (:ws client) (ws-open? (:ws client)))
     (enqueue-send-task!
@@ -113,16 +141,35 @@
      (fn []
        (when (and (:ws client) (ws-open? (:ws client)))
          (if-let [*pending (:pending-pull-since client)]
-           (let [pending @*pending]
-             (when (or (nil? pending) (< since pending))
+           (let [pending @*pending
+                 *sent-at (:pending-pull-sent-at client)
+                 now (now-ms)
+                 expired? (and (some? pending)
+                               *sent-at
+                               (some? @*sent-at)
+                               (>= (- now @*sent-at) pull-reply-timeout-ms))]
+             (when expired?
+               (log/info :db-sync/pull-unanswered-retry
+                         {:repo (:repo client)
+                          :since since
+                          :pending pending}))
+             (when (or (nil? pending) (< since pending) expired?)
                (reset! *pending since)
+               (when *sent-at
+                 (reset! *sent-at now)
+                 (schedule-pull-reply-check! client since now))
                (send! (:ws client) {:type "pull" :since since})))
            (send! (:ws client) {:type "pull" :since since})))))))
 
-(defn- clear-pending-pull!
+(defn clear-pending-pull!
+  "Drops the in-flight pull marker. The reply is not coming (the socket closed,
+  a new socket opened, or pull/ok arrived), so the next pull from this t must
+  be sent."
   [client]
   (when-let [*pending (:pending-pull-since client)]
-    (reset! *pending nil)))
+    (reset! *pending nil))
+  (when-let [*sent-at (:pending-pull-sent-at client)]
+    (reset! *sent-at nil)))
 
 (defn- pending-local-tx?
   [repo]

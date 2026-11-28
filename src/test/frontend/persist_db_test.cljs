@@ -1344,6 +1344,8 @@
 (deftest electron-runtime-recovery-replaces-client-when-worker-endpoint-changes
   (async done
          (let [recovery! #'persist-db/<trigger-db-worker-runtime-recovery!
+               replaced-repos (atom [])
+               prev-on-replaced @persist-db/*on-db-worker-replaced
                ipc-calls (atom [])
                start-calls (atom [])
                stop-calls (atom [])
@@ -1363,7 +1365,10 @@
                original-set-current-repo! state/set-current-repo!
                original-notification-show! notification/show!]
            (reset-runtime-state!)
-           (state/replace-state! (assoc original-state :git/current-repo "logseq_db_graph_a"))
+           (reset! persist-db/*on-db-worker-replaced
+                   (fn [repo] (swap! replaced-repos conj repo)))
+           (state/replace-state! (assoc original-state :git/current-repo "logseq_db_graph_a"
+                                        :rtc/state {:rtc-lock true}))
            (reset! persist-db/remote-db old-client)
            (reset! persist-db/remote-repo "logseq_db_graph_a")
            (reset! persist-db/remote-runtime-state {:repo "logseq_db_graph_a"
@@ -1409,10 +1414,13 @@
                  (is (= "logseq_db_graph_a" (state/get-current-repo)))
                  (is (= new-client @persist-db/remote-db))
                  (is (= "logseq_db_graph_a" @persist-db/remote-repo))
-                 (is (= wrapped-worker @state/*db-worker)))
+                 (is (= wrapped-worker @state/*db-worker))
+                 (is (= ["logseq_db_graph_a"] @replaced-repos))
+                 (is (false? (:rtc-lock (:rtc/state (state/get-state))))))
                (p/catch (fn [e]
                           (is false (str "unexpected error: " e))))
                (p/finally (fn []
+                            (reset! persist-db/*on-db-worker-replaced prev-on-replaced)
                             (state/replace-state! original-state)
                             (set! ipc/ipc original-ipc)
                             (set! remote/start! original-start!)

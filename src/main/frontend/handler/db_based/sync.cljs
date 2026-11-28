@@ -226,13 +226,15 @@
     (state/<invoke-db-worker :thread-api/sync-app-state payload)))
 
 (defn <rtc-start!
-  [repo & {:keys [_stop-before-start?] :as _opts}]
+  [repo & {:keys [stop-before-start?] :as _opts}]
   (p/let [_ (<wait-for-db-worker-ready!)]
     (if (should-start-rtc? repo)
       (do
-        (log/info :db-sync/start {:repo repo})
+        (log/info :db-sync/start {:repo repo :stop-before-start? (boolean stop-before-start?)})
         (p/let [_ (<sync-auth-state-to-db-worker!)]
-          (state/<invoke-db-worker :thread-api/db-sync-start repo)))
+          (if stop-before-start?
+            (state/<invoke-db-worker :thread-api/db-sync-start repo {:stop-before-start? true})
+            (state/<invoke-db-worker :thread-api/db-sync-start repo))))
       (do
         (log/info :db-sync/skip-start {:repo repo :reason :graph-not-in-remote-list
                                        :remote-graphs-loading? (:rtc/loading-graphs? (state/get-state))})

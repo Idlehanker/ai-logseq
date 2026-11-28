@@ -4,6 +4,7 @@
             [frontend.config :as config]
             [frontend.handler.db-based.rtc-flows :as rtc-flows]
             [frontend.handler.db-based.sync :as rtc-handler]
+            [frontend.persist-db :as persist-db]
             [frontend.state :as state]
             [lambdaisland.glogi :as log]
             [logseq.common.util :as common-util]
@@ -43,3 +44,8 @@
  (fn [[start-reason repo]]
    (log/info :try-to-start-rtc [start-reason repo])
    (p/do! (rtc-handler/<rtc-start! (or repo (state/get-current-repo))))))
+
+(reset! persist-db/*on-db-worker-replaced
+        (fn [repo]
+          (log/info :db-worker-replaced-restart-sync {:repo repo})
+          (rtc-flows/trigger-rtc-start repo)))

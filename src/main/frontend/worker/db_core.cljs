@@ -841,12 +841,16 @@
 
 (declare start-db!)
 (def-thread-api :thread-api/db-sync-start
-  [repo]
-  (if (db-sync-dbs-open? repo)
-    (db-sync/start! repo)
-    (p/do!
-     (start-db! repo {:close-other-db? false})
-     (db-sync/start! repo))))
+  [repo & [opts]]
+  (let [start! (fn []
+                 (if (:stop-before-start? opts)
+                   (db-sync/start! repo opts)
+                   (db-sync/start! repo)))]
+    (if (db-sync-dbs-open? repo)
+      (start!)
+      (p/do!
+       (start-db! repo {:close-other-db? false})
+       (start!)))))
 
 ;; [graph service]
 (defonce *service (atom []))
