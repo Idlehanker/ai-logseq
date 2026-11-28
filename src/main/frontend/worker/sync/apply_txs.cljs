@@ -1125,27 +1125,178 @@
          [item]))
      tx-data)))
 
+;; One reverse of a ~401k-datom local tx has to fit in the worker. Smaller
+;; transacts on the temp batch conn let that finish. The real graph is still
+;; written by one final transact! inside batch-transact-with-temp-conn!.
+(def ^:private reverse-tx-chunk-size 20000)
+
+(defonce ^:private *apply-heartbeat (atom nil))
+
+(defn- mem-meta
+  []
+  (try
+    (if (and (exists? js/process) (fn? (.-memoryUsage js/process)))
+      (let [usage (.memoryUsage js/process)
+            heap (when (exists? js/require)
+                   (.getHeapStatistics (js/require "v8")))]
+        {:rss (.-rss usage)
+         :heap-used (.-heapUsed usage)
+         :heap-total (.-heapTotal usage)
+         :heap-size-limit (some-> heap .-heap_size_limit)
+         :external (.-external usage)})
+      {})
+    (catch :default e
+      {:mem-error (or (.-message e) (str e))})))
+
+(defn- stop-apply-heartbeat! []
+  (when-let [{:keys [id]} @*apply-heartbeat]
+    (js/clearInterval id)
+    (reset! *apply-heartbeat nil))
+  nil)
+
+(defn- start-apply-heartbeat! []
+  (stop-apply-heartbeat!)
+  (let [t0 (js/Date.now)
+        state (atom {:step :enter :t0 t0 :index nil})
+        id (js/setInterval
+            (fn []
+              (let [{:keys [step t0 index]} @state]
+                (log/info :db-sync/pull-apply-heartbeat
+                          {:step step
+                           :elapsed-ms (- (js/Date.now) t0)
+                           :index index
+                           :t0 t0})))
+            5000)]
+    (when (fn? (some-> id .-unref))
+      (.unref id))
+    (reset! *apply-heartbeat {:state state :id id}))
+  nil)
+
+(defn- set-apply-step!
+  [step & [index]]
+  (when-let [{:keys [state]} @*apply-heartbeat]
+    (swap! state assoc :step step :index index))
+  nil)
+
+(defn- pending-tx-summary
+  [local-txs]
+  {:rows (mapv (fn [index {:keys [tx-id outliner-op tx reversed-tx forward-outliner-ops]}]
+                 {:index index
+                  :tx-id tx-id
+                  :outliner-op outliner-op
+                  :normalized-count (count tx)
+                  :reversed-count (count reversed-tx)
+                  :forward-count (count forward-outliner-ops)})
+               (range)
+               (take 400 local-txs))
+   :truncated? (> (count local-txs) 400)})
+
+(defn- broadcast-apply-hold!
+  [repo remote-tx-count local-tx-count]
+  (shared-service/broadcast-to-clients!
+   :logseq-apply-hold
+   {:repo repo
+    :remote-tx-count remote-tx-count
+    :local-tx-count local-tx-count}))
+
+(defn- broadcast-apply-hold-clear! []
+  (shared-service/broadcast-to-clients! :logseq-apply-hold-clear {}))
+
+(defn- temp-batch-conn?
+  [conn]
+  (let [db @conn]
+    (boolean (and (:batch-tx? db) (:skip-store? db)))))
+
+(defn reverse-tx-transact-plan
+  "`:chunk` only on the temp batch conn. A real conn stays one transact so a
+   failed chunk cannot commit part of the graph."
+  [tx-count temp-batch?]
+  (cond
+    (and (> tx-count reverse-tx-chunk-size) temp-batch?) :chunk
+    (> tx-count reverse-tx-chunk-size) :fallback
+    :else :once))
+
+(defn- transact-reverse-chunks!
+  [conn tx-data tx-meta index tx-id]
+  (let [chunks (mapv vec (partition-all reverse-tx-chunk-size tx-data))
+        expected (count tx-data)
+        actual (reduce + 0 (map count chunks))]
+    (when (not= expected actual)
+      (log/error :db-sync/pull-apply-chunk-count-mismatch
+                 {:index index :tx-id tx-id :expected expected :actual actual})
+      (throw (ex-info "reverse tx chunk count mismatch"
+                      {:index index :tx-id tx-id :expected expected :actual actual})))
+    (log/info :db-sync/pull-apply-reverse-tx-transact-chunked
+              {:index index
+               :tx-id tx-id
+               :count expected
+               :chunk-size reverse-tx-chunk-size
+               :chunks (count chunks)})
+    (doseq [[chunk-index chunk] (map-indexed vector chunks)]
+      (log/info :db-sync/pull-apply-reverse-tx-transact-chunk
+                {:index index
+                 :tx-id tx-id
+                 :chunk-index chunk-index
+                 :count (count chunk)})
+      (ldb/transact! conn chunk tx-meta))
+    (log/info :db-sync/pull-apply-reverse-tx-transact-chunk-all-done
+              {:index index
+               :tx-id tx-id
+               :count expected
+               :chunks (count chunks)})))
+
+(defn- transact-reverse-tx!
+  [conn tx-data local-tx index]
+  (let [tx-meta {:outliner-op (:outliner-op local-tx)
+                 :reverse? true
+                 :skip-validate-db? true}
+        tx-id (:tx-id local-tx)
+        n (count tx-data)]
+    (case (reverse-tx-transact-plan n (temp-batch-conn? conn))
+      :chunk
+      (transact-reverse-chunks! conn tx-data tx-meta index tx-id)
+
+      :fallback
+      (do
+        (log/info :db-sync/pull-apply-chunk-fallback
+                  {:index index :tx-id tx-id :count n :reason :real-conn})
+        (ldb/transact! conn tx-data tx-meta))
+
+      (ldb/transact! conn tx-data tx-meta))))
+
 (defn- reverse-history-action!
-  [conn local-tx]
-  (if-let [tx-data (seq (:reversed-tx local-tx))]
-              (let [db @conn
-                    tx-data' (cond->> (some->> tx-data
-                                              (map (partial resolve-temp-id db))
-                                              normalize-tx-data-for-rebase)
-                             (= :insert-blocks (:outliner-op local-tx))
-                             (expand-block-retracts-to-descendants db))]
-      (ldb/transact! conn
-                     tx-data'
-                     {:outliner-op (:outliner-op local-tx)
-                      :reverse? true
-                      :skip-validate-db? true}))
-    ;; Built-in sync repair :fix rows are idempotent and can be queued without
-    ;; reverse data; normal user edits must still carry reverse tx-data.
-    (when-not (= :fix (:outliner-op local-tx))
-      (invalid-rebase-op! :reverse-history-action
-                          {:reason :missing-reversed-tx-data
-                           :tx-id (:tx-id local-tx)
-                           :outliner-op (:outliner-op local-tx)}))))
+  [conn local-tx index]
+  (let [tx-id (:tx-id local-tx)
+        t0 (js/Date.now)]
+    (if-let [tx-data (seq (:reversed-tx local-tx))]
+      (do
+        (log/info :db-sync/pull-apply-reverse-tx-resolve-start
+                  {:index index :tx-id tx-id :count (count tx-data)})
+        (let [db @conn
+              tx-data' (cond->> (some->> tx-data
+                                         (map (partial resolve-temp-id db))
+                                         normalize-tx-data-for-rebase)
+                         (= :insert-blocks (:outliner-op local-tx))
+                         (expand-block-retracts-to-descendants db))]
+          (log/info :db-sync/pull-apply-reverse-tx-transact-start
+                    {:index index
+                     :tx-id tx-id
+                     :count (count tx-data')
+                     :elapsed-ms (- (js/Date.now) t0)})
+          (log/info :db-sync/pull-apply-reverse-tx-transact-mem (mem-meta))
+          (transact-reverse-tx! conn tx-data' local-tx index)
+          (log/info :db-sync/pull-apply-reverse-tx-transact-done
+                    {:index index
+                     :tx-id tx-id
+                     :elapsed-ms (- (js/Date.now) t0)})
+          (log/info :db-sync/pull-apply-reverse-tx-transact-mem-done (mem-meta))))
+      ;; Built-in sync repair :fix rows are idempotent and can be queued without
+      ;; reverse data; normal user edits must still carry reverse tx-data.
+      (when-not (= :fix (:outliner-op local-tx))
+        (invalid-rebase-op! :reverse-history-action
+                            {:reason :missing-reversed-tx-data
+                             :tx-id tx-id
+                             :outliner-op (:outliner-op local-tx)})))))
 
 (defn- replace-uuid-str-with-eid
   [db v]
@@ -1305,8 +1456,13 @@
         reverse
         (map-indexed
          (fn [index local-tx]
+           (set-apply-step! :reverse-local-tx index)
+           (log/info :db-sync/pull-apply-reverse-tx-start
+                     {:index index
+                      :tx-id (:tx-id local-tx)
+                      :outliner-op (:outliner-op local-tx)})
            (try
-             (reverse-history-action! conn local-tx)
+             (reverse-history-action! conn local-tx index)
              (catch :default e
                (if (expected-stale-rebase-error? e)
                  (do
@@ -1320,8 +1476,10 @@
                  (do
                    (log/error ::reverse-local-tx-error
                               {:index index
-                               :local-tx local-tx
-                               :local-txs local-txs})
+                               :tx-id (:tx-id local-tx)
+                               :outliner-op (:outliner-op local-tx)
+                               :reversed-count (count (:reversed-tx local-tx))
+                               :local-tx-count (count local-txs)})
                    (throw e)))))))
         (keep identity)
         vec)))
@@ -1674,8 +1832,21 @@
 
 (defn- rebase-local-txs!
   [repo conn local-txs rebase-db-before]
-  (mapv (fn [local-tx]
-          (rebase-local-op! repo conn local-tx rebase-db-before))
+  (mapv (fn [index local-tx]
+          (let [t0 (js/Date.now)]
+            (set-apply-step! :rebase-local-op! index)
+            (log/info :db-sync/pull-apply-rebase-tx-start
+                      {:index index
+                       :tx-id (:tx-id local-tx)
+                       :outliner-op (:outliner-op local-tx)})
+            (let [result (rebase-local-op! repo conn local-tx rebase-db-before)]
+              (log/info :db-sync/pull-apply-rebase-tx-done
+                        {:index index
+                         :tx-id (:tx-id local-tx)
+                         :elapsed-ms (- (js/Date.now) t0)
+                         :status (:status result)})
+              result)))
+        (range)
         local-txs))
 
 (defn- fix-tx!
@@ -1728,21 +1899,51 @@
         rebase-db-before @conn
         conflicts (remote-sync-conflicts rebase-db-before local-txs remote-txs)]
     (try
+      (log/info :db-sync/pull-apply-with-local-start
+                {:local-tx-count (count local-txs)
+                 :remote-tx-count (count remote-txs)
+                 :conflict-count (count conflicts)})
       (when (seq conflicts)
         (client-op/add-sync-conflicts! repo conflicts)
         (broadcast-sync-conflicts! repo conflicts))
-      (let [tx-report (ldb/batch-transact-with-temp-conn!
+      (set-apply-step! :batch-transact-with-temp-conn!)
+      (log/info :db-sync/pull-apply-batch-transact-start
+                {:local-tx-count (count local-txs)})
+      (let [batch-t0 (js/Date.now)
+            tx-report (ldb/batch-transact-with-temp-conn!
                        conn
                        tx-meta
                        (fn [conn]
-                         (reverse-local-txs! conn local-txs)
+                         (let [reverse-t0 (js/Date.now)]
+                           (set-apply-step! :reverse-local-txs!)
+                           (log/info :db-sync/pull-apply-reverse-start
+                                     {:local-tx-count (count local-txs)
+                                      :elapsed-ms (- (js/Date.now)
+                                                     (or (some-> @*apply-heartbeat :state deref :t0)
+                                                         reverse-t0))})
+                           (reverse-local-txs! conn local-txs)
+                           (log/info :db-sync/pull-apply-reverse-done
+                                     {:elapsed-ms (- (js/Date.now) reverse-t0)}))
 
-                         (reset! *remote-tx-results
-                                 (transact-remote-txs! conn remote-txs
-                                                       :db-before-local-reversal rebase-db-before))
+                         (let [remote-t0 (js/Date.now)]
+                           (set-apply-step! :transact-remote-txs!)
+                           (log/info :db-sync/pull-apply-transact-remote-start
+                                     {:remote-tx-count (count remote-txs)})
+                           (reset! *remote-tx-results
+                                   (transact-remote-txs! conn remote-txs
+                                                         :db-before-local-reversal rebase-db-before))
+                           (log/info :db-sync/pull-apply-transact-remote-done
+                                     {:elapsed-ms (- (js/Date.now) remote-t0)}))
 
-                         (reset! *rebase-results
-                                 (rebase-local-txs! repo conn local-txs rebase-db-before)))
+                         (let [rebase-t0 (js/Date.now)]
+                           (set-apply-step! :rebase-local-txs!)
+                           (log/info :db-sync/pull-apply-rebase-start
+                                     {:local-tx-count (count local-txs)})
+                           (reset! *rebase-results
+                                   (rebase-local-txs! repo conn local-txs rebase-db-before))
+                           (log/info :db-sync/pull-apply-rebase-done
+                                     {:elapsed-ms (- (js/Date.now) rebase-t0)}))
+                         (set-apply-step! :batch-transact-after-callback))
 
                        {:listen-db (fn [{:keys [tx-meta tx-data] :as tx-report}]
                                      (when (and (= :rebase (:outliner-op tx-meta))
@@ -1750,10 +1951,17 @@
                                                 (seq tx-data))
                                        (swap! *rebase-tx-reports conj tx-report)))
                         :before-commit #(fail-if-pending-tx-snapshot-changed! repo local-txs)})]
+        (set-apply-step! :handle-local-tx!)
+        (log/info :db-sync/pull-apply-batch-transact-done
+                  {:elapsed-ms (- (js/Date.now) batch-t0)})
         (doseq [tx-report @*rebase-tx-reports]
           (handle-local-tx! repo tx-report))
 
+        (set-apply-step! :repair-applied-txs!)
+        (log/info :db-sync/pull-apply-repair-start {})
         (repair-applied-txs! conn tx-report)
+        (log/info :db-sync/pull-apply-repair-done {})
+        (set-apply-step! :mark-pending-txs-false!)
         ;; Mark only explicitly stale rebases as non-pending.
         ;; Do not infer stale via tx-id set-diff, which can hide still-valid
         ;; pending txs that should wait for server ack/reject.
@@ -1776,6 +1984,8 @@
 
 (defn- apply-remote-tx-without-local-changes!
   [{:keys [repo conn local-txs remote-txs db-migrate? skip-final-validate?]}]
+  (log/info :db-sync/pull-apply-without-local-start
+            {:remote-tx-count (count remote-txs)})
   (let [remote-tx-results (atom [])
         tx-report (ldb/batch-transact-with-temp-conn!
                    conn
@@ -1787,8 +1997,14 @@
                      skip-final-validate?
                      (assoc :skip-validate-db? true))
                    (fn [conn]
-                     (reset! remote-tx-results
-                             (transact-remote-txs! conn remote-txs)))
+                     (let [t0 (js/Date.now)]
+                       (set-apply-step! :transact-remote-txs!-no-local)
+                       (log/info :db-sync/pull-apply-without-local-transact-start
+                                 {:remote-tx-count (count remote-txs)})
+                       (reset! remote-tx-results
+                               (transact-remote-txs! conn remote-txs))
+                       (log/info :db-sync/pull-apply-without-local-transact-done
+                                 {:elapsed-ms (- (js/Date.now) t0)})))
                    {:before-commit #(fail-if-pending-tx-snapshot-changed! repo local-txs)})]
     (repair-applied-txs! conn tx-report)
     {:remote-asset-tx-data (mapcat (comp :tx-data :report) @remote-tx-results)}))
@@ -1834,13 +2050,25 @@
   (when-let [*inflight (:inflight client)]
     (reset! *inflight []))
 
+  (log/info :db-sync/pull-apply-finish-start {:repo repo})
+  (set-apply-step! :rehydrate-large-titles!)
+  (log/info :db-sync/pull-apply-rehydrate-start {:repo repo})
   (p/let [_ (when-let [result (rehydrate-large-titles! repo {:tx-data remote-tx-data
                                                              :graph-id (:graph-id client)})]
               (p/catch result
                        (fn [error]
                          (log/error :db-sync/large-title-rehydrate-failed
-                                    {:repo repo :error error}))))
-          _ (download-missing-remote-assets-for-owner! repo client remote-asset-tx-data)]
+                                    {:repo repo
+                                     :error-message (or (ex-message error)
+                                                        (.-message error)
+                                                        (str error))}))))
+          _ (do
+              (log/info :db-sync/pull-apply-rehydrate-done {:repo repo})
+              (set-apply-step! :download-missing-remote-assets!)
+              (log/info :db-sync/pull-apply-assets-start {:repo repo})
+              (download-missing-remote-assets-for-owner! repo client remote-asset-tx-data))]
+    (log/info :db-sync/pull-apply-assets-done {:repo repo})
+    (log/info :db-sync/pull-apply-finish-done {:repo repo})
     nil))
 
 (defn- <retry-apply-remote-txs!
@@ -1884,9 +2112,9 @@
                                          :has-local-changes? has-local-changes?
                                          :remote-tx-count (count remote-txs)
                                          :local-tx-count (count local-txs)
-                                         :remote-txs remote-txs
-                                         :local-txs local-txs
-                                         :error error})
+                                         :error-message (or (ex-message error)
+                                                            (.-message error)
+                                                            (str error))})
                              (report-apply-remote-txs-error!
                               error
                               {:has-local-changes? has-local-changes?
@@ -1902,27 +2130,75 @@
    (apply-remote-txs! repo client remote-txs 0))
   ([repo client remote-txs snapshot-retry-count]
    (if-let [conn (worker-state/get-datascript-conn repo)]
-     (let [local-txs (pending-txs repo)
-           has-local-changes? (boolean (seq local-txs))
-           remote-tx-data* (mapcat :tx-data remote-txs)
-           db-migrate? (remote-txs-db-migrate? remote-txs)
-           apply-context {:repo repo
-                          :conn conn
-                          :local-txs local-txs
-                          :remote-txs remote-txs
-                          :temp-tx-meta {:rtc-tx? true
-                                         :gen-undo-ops? false}
-                          :db-migrate? db-migrate?
-                          :skip-final-validate? db-migrate?}
-           apply-args {:repo repo
-                       :client client
-                       :has-local-changes? has-local-changes?
-                       :remote-txs remote-txs
-                       :local-txs local-txs
-                       :apply-context apply-context
-                       :remote-tx-data remote-tx-data*
-                       :snapshot-retry-count snapshot-retry-count}]
-       (apply-remote-txs-with-retry! apply-args))
+     (let [started-at (js/Date.now)
+           remote-tx-count (count remote-txs)]
+       (start-apply-heartbeat!)
+       (try
+         (set-apply-step! :apply-remote-txs!-enter)
+         (log/info :db-sync/pull-apply-inner-enter
+                   {:repo repo
+                    :remote-tx-count remote-tx-count
+                    :snapshot-retry-count snapshot-retry-count})
+         ;; Broadcast before reading pending rows. A huge reversed tx can block
+         ;; the worker, and the renderer must already be holding replacement.
+         (broadcast-apply-hold! repo remote-tx-count nil)
+         (set-apply-step! :pending-txs)
+         (log/info :db-sync/pull-apply-pending-txs-start {:repo repo})
+         (let [local-txs (pending-txs repo)
+             has-local-changes? (boolean (seq local-txs))
+             remote-tx-data* (mapcat :tx-data remote-txs)
+             db-migrate? (remote-txs-db-migrate? remote-txs)
+             apply-context {:repo repo
+                            :conn conn
+                            :local-txs local-txs
+                            :remote-txs remote-txs
+                            :temp-tx-meta {:rtc-tx? true
+                                           :gen-undo-ops? false}
+                            :db-migrate? db-migrate?
+                            :skip-final-validate? db-migrate?}
+             apply-args {:repo repo
+                         :client client
+                         :has-local-changes? has-local-changes?
+                         :remote-txs remote-txs
+                         :local-txs local-txs
+                         :apply-context apply-context
+                         :remote-tx-data remote-tx-data*
+                         :snapshot-retry-count snapshot-retry-count}]
+         (log/info :db-sync/pull-apply-pending-txs-done
+                   {:repo repo
+                    :local-tx-count (count local-txs)
+                    :elapsed-ms (- (js/Date.now) started-at)
+                    :pending-summary (pending-tx-summary local-txs)})
+         (log/info :db-sync/pull-apply-inner-dispatch
+                   {:repo repo
+                    :has-local-changes? has-local-changes?
+                    :local-tx-count (count local-txs)
+                    :remote-tx-count remote-tx-count
+                    :db-migrate? (boolean db-migrate?)
+                    :snapshot-retry-count snapshot-retry-count})
+         (-> (p/do! (apply-remote-txs-with-retry! apply-args))
+             (p/then (fn [result]
+                       (log/info :db-sync/pull-apply-inner-done
+                                 {:repo repo
+                                  :success? true
+                                  :elapsed-ms (- (js/Date.now) started-at)})
+                       result))
+             (p/catch (fn [error]
+                        (log/info :db-sync/pull-apply-inner-done
+                                  {:repo repo
+                                   :success? false
+                                   :elapsed-ms (- (js/Date.now) started-at)
+                                   :error-message (or (ex-message error)
+                                                      (.-message error)
+                                                      (str error))})
+                        (throw error)))
+             (p/finally (fn []
+                          (stop-apply-heartbeat!)
+                          (broadcast-apply-hold-clear!)))))
+         (catch :default error
+           (stop-apply-heartbeat!)
+           (broadcast-apply-hold-clear!)
+           (throw error))))
      (fail-fast :db-sync/missing-db {:repo repo :op :apply-remote-txs}))))
 
 (defn apply-remote-tx!

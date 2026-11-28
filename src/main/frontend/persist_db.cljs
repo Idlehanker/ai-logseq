@@ -7,6 +7,7 @@
             [frontend.db.subs :as db-subs]
             [frontend.handler.notification :as notification]
             [frontend.handler.worker :as worker-handler]
+            [frontend.persist-db.apply-hold :as apply-hold]
             [frontend.persist-db.browser :as browser]
             [frontend.persist-db.protocol :as protocol]
             [frontend.persist-db.remote :as remote]
@@ -183,6 +184,8 @@
   decides whether the worker must be replaced; a healthy worker keeps the current
   client so its SSE reconnect path and in-flight invokes continue."
   [repo remote-client session-id]
+  (apply-hold/install-retrigger!
+   #(<recover-remote-impl! repo remote-client session-id))
   (let [active? #(active-runtime-client? @remote-runtime-state repo session-id remote-client)
         skip! (fn [reason]
                 (log/info :event :db-worker-runtime-recovery-skipped
@@ -190,6 +193,16 @@
                           :reason reason)
                 nil)]
     (cond
+      (apply-hold/hold-active?)
+      (do
+        ;; One skipped attempt must not stick, or a later dead worker never restarts.
+        (swap! remote-runtime-state
+               (fn [state]
+                 (if (active-runtime-client? state repo session-id remote-client)
+                   (assoc state :recovery-triggered? false)
+                   state)))
+        (skip! :apply-hold))
+
       (not (active?))
       (skip! :runtime-changed)
 

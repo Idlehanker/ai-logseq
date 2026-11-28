@@ -123,9 +123,23 @@
   [client since sent-at]
   (let [timer (js/setTimeout
                (fn []
-                 (when (and (= since (some-> (:pending-pull-since client) deref))
-                            (= sent-at (some-> (:pending-pull-sent-at client) deref)))
-                   (request-pull! client since)))
+                 (let [pending (some-> (:pending-pull-since client) deref)
+                       sent-at* (some-> (:pending-pull-sent-at client) deref)
+                       since-matches? (= since pending)
+                       sent-at-matches? (= sent-at sent-at*)
+                       resend? (and since-matches? sent-at-matches?)]
+                   (log/info :db-sync/pull-unanswered-timer
+                             {:repo (:repo client)
+                              :since since
+                              :pending-since pending
+                              :sent-at-matches? sent-at-matches?
+                              :resend? resend?
+                              :skip-reason (cond
+                                             resend? nil
+                                             since-matches? :sent-at-mismatch
+                                             :else :pending-since-mismatch)})
+                   (when resend?
+                     (request-pull! client since))))
                pull-reply-timeout-ms)]
     ;; A node worker must be allowed to exit while this check is pending.
     (when (fn? (some-> timer .-unref))
@@ -135,31 +149,64 @@
   "Sends one pull from `since`. A second request for the same t is dropped until
   pull/ok, unless the first reply has been missing for pull-reply-timeout-ms."
   [client since]
-  (when (and (:ws client) (ws-open? (:ws client)))
-    (enqueue-send-task!
-     client
-     (fn []
-       (when (and (:ws client) (ws-open? (:ws client)))
-         (if-let [*pending (:pending-pull-since client)]
-           (let [pending @*pending
-                 *sent-at (:pending-pull-sent-at client)
-                 now (now-ms)
-                 expired? (and (some? pending)
-                               *sent-at
-                               (some? @*sent-at)
-                               (>= (- now @*sent-at) pull-reply-timeout-ms))]
-             (when expired?
-               (log/info :db-sync/pull-unanswered-retry
-                         {:repo (:repo client)
+  (let [repo (:repo client)]
+    (if (and (:ws client) (ws-open? (:ws client)))
+      (enqueue-send-task!
+       client
+       (fn []
+         (if (and (:ws client) (ws-open? (:ws client)))
+           (if-let [*pending (:pending-pull-since client)]
+             (let [pending @*pending
+                   *sent-at (:pending-pull-sent-at client)
+                   now (now-ms)
+                   expired? (and (some? pending)
+                                 *sent-at
+                                 (some? @*sent-at)
+                                 (>= (- now @*sent-at) pull-reply-timeout-ms))]
+               (when expired?
+                 (log/info :db-sync/pull-unanswered-retry
+                           {:repo repo
+                            :since since
+                            :pending pending}))
+               (if (or (nil? pending) (< since pending) expired?)
+                 (do
+                   (reset! *pending since)
+                   (when *sent-at
+                     (reset! *sent-at now)
+                     (schedule-pull-reply-check! client since now))
+                   (log/info :db-sync/pull-sent
+                             {:repo repo
+                              :since since
+                              :expired? (boolean expired?)
+                              :duplicate? false})
+                   (send! (:ws client) {:type "pull" :since since}))
+                 (log/info :db-sync/pull-send-skipped
+                           {:repo repo
+                            :since since
+                            :expired? false
+                            :duplicate? true
+                            :pending pending
+                            :skip-reason :pending-not-expired})))
+             (do
+               (log/info :db-sync/pull-sent
+                         {:repo repo
                           :since since
-                          :pending pending}))
-             (when (or (nil? pending) (< since pending) expired?)
-               (reset! *pending since)
-               (when *sent-at
-                 (reset! *sent-at now)
-                 (schedule-pull-reply-check! client since now))
+                          :expired? false
+                          :duplicate? false
+                          :pending-atom? false})
                (send! (:ws client) {:type "pull" :since since})))
-           (send! (:ws client) {:type "pull" :since since})))))))
+           (log/info :db-sync/pull-send-skipped
+                     {:repo repo
+                      :since since
+                      :expired? false
+                      :duplicate? false
+                      :skip-reason :ws-not-open-in-send-queue}))))
+      (log/info :db-sync/pull-send-skipped
+                {:repo repo
+                 :since since
+                 :expired? false
+                 :duplicate? false
+                 :skip-reason :ws-not-open}))))
 
 (defn clear-pending-pull!
   "Drops the in-flight pull marker. The reply is not coming (the socket closed,
@@ -381,12 +428,25 @@
 
 (defn- handle-pull-ok!
   [repo client local-tx remote-tx remote-checksum message]
-  (clear-pending-pull! client)
-  ;; (log/info ::handle-pull-ok! {:repo repo
-  ;;                              :remote-tx remote-tx
-  ;;                              :local-tx local-tx})
-  (when (> remote-tx local-tx)
-    (let [txs (:txs message)]
+  (let [txs (:txs message)
+        tx-count (count txs)
+        empty-txs? (not (seq txs))
+        ahead? (> remote-tx local-tx)
+        will-apply? (and ahead? (not empty-txs?))]
+    (log/info :db-sync/pull-ok-received
+              {:repo repo
+               :remote-tx remote-tx
+               :local-tx local-tx
+               :tx-count tx-count
+               :empty-txs? empty-txs?
+               :will-apply? will-apply?
+               :skip-reason (cond
+                              will-apply? nil
+                              (not ahead?) :remote-tx-not-ahead
+                              empty-txs? :empty-txs
+                              :else :not-applied)})
+    (clear-pending-pull! client)
+    (when ahead?
       (require-non-negative remote-tx {:repo repo :type "pull/ok"})
       (require-seq txs {:repo repo :type "pull/ok" :field :txs})
       (let [remote-txs (mapv (fn [data]
@@ -394,35 +454,69 @@
                                 :outliner-op (:outliner-op data)
                                 :tx-data (parse-transit (:tx data) {:repo repo :type "pull/ok"})})
                              txs)]
-        ;; (log/info ::handle-pull-remote-txs-count {:count (count remote-txs)})
-        (when (seq remote-txs)
+        (if (seq remote-txs)
           (->
-           (p/let [graph-e2ee? (sync-crypt/graph-e2ee? repo)
-                   ;; _ (log/info ::handle-pull-request-aes-key {})
+           (p/let [_ (log/info :db-sync/pull-apply-start
+                               {:repo repo
+                                :tx-count (count remote-txs)
+                                :from-t local-tx
+                                :to-t remote-tx
+                                :local-tx local-tx})
+                   graph-e2ee? (sync-crypt/graph-e2ee? repo)
+                   _ (log/info :db-sync/pull-apply-e2ee
+                               {:repo repo :graph-e2ee? (boolean graph-e2ee?) :from-t local-tx})
                    aes-key (sync-crypt/<ensure-graph-aes-key repo (:graph-id client))
-                   ;; _ (when (some? aes-key)
-                   ;;     (log/info ::handle-pull-request-aes-key-success {}))
+                   _ (log/info :db-sync/pull-apply-aes-key
+                               {:repo repo
+                                :graph-e2ee? (boolean graph-e2ee?)
+                                :aes-key-present? (some? aes-key)})
                    _ (when (and graph-e2ee? (nil? aes-key))
+                       (log/info :db-sync/pull-apply-skipped
+                                 {:repo repo :skip-reason :missing-aes-key})
                        (fail-fast :db-sync/missing-field {:repo repo :field :aes-key}))
+                   _ (log/info :db-sync/pull-apply-decrypt-start
+                               {:repo repo :will-decrypt? (boolean aes-key) :tx-count (count remote-txs)})
                    remote-txs* (if aes-key
                                  (p/all (mapv (fn [{:keys [tx-data] :as remote-tx}]
                                                 (p/let [tx-data* (sync-crypt/<decrypt-tx-data aes-key tx-data)]
                                                   (assoc remote-tx :tx-data tx-data*)))
                                               remote-txs))
                                  (p/resolved remote-txs))
+                   _ (log/info :db-sync/pull-apply-decrypt-done
+                               {:repo repo :tx-count (count remote-txs*)})
+                   _ (log/info :db-sync/pull-apply-apply-start
+                               {:repo repo :tx-count (count remote-txs*)})
                    _ (try
                        (sync-apply/apply-remote-txs! repo client remote-txs*)
                        (catch :default e
                          (log/error ::apply-remote-tx e)
                          (throw e)))]
+             (log/info :db-sync/pull-apply-apply-ok {:repo repo :to-t remote-tx})
              (client-op/update-local-tx repo remote-tx)
+             (log/info :db-sync/pull-apply-update-local-tx
+                       {:repo repo
+                        :requested-local-tx remote-tx
+                        :local-tx-after (client-op/get-local-tx repo)})
              (broadcast-rtc-state! client)
              (verify-sync-checksum! repo client remote-tx remote-tx remote-checksum {:type "pull/ok"})
-             (sync-apply/enqueue-flush-pending! repo client))
+             (sync-apply/enqueue-flush-pending! repo client)
+             (log/info :db-sync/pull-apply-finished
+                       {:repo repo
+                        :success? true
+                        :local-tx (client-op/get-local-tx repo)}))
            (p/then (fn [_]
                      (sync-util/clear-last-sync-error! client)))
            (p/catch (fn [error]
-                      (sync-util/set-last-sync-error! client error)))))))))
+                      (log/info :db-sync/pull-apply-failed
+                                {:repo repo
+                                 :success? false
+                                 :local-tx (client-op/get-local-tx repo)
+                                 :error-message (or (ex-message error)
+                                                    (.-message error)
+                                                    (str error))})
+                      (sync-util/set-last-sync-error! client error))))
+          (log/info :db-sync/pull-apply-skipped
+                    {:repo repo :skip-reason :empty-after-parse}))))))
 
 (defn- handle-changed!
   [repo client local-tx remote-tx]

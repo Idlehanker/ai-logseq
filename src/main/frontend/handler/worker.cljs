@@ -8,6 +8,7 @@
             [frontend.handler.e2ee :as e2ee-handler]
             [frontend.handler.file-graph-import :as file-graph-import]
             [frontend.handler.notification :as notification]
+            [frontend.persist-db.apply-hold :as apply-hold]
             [frontend.state :as state]
             [lambdaisland.glogi :as log]
             [logseq.db :as ldb]
@@ -75,6 +76,12 @@
 
 (defmethod handle :rtc-log [_ _worker log]
   (state/pub-event! [:rtc/log log]))
+
+(defmethod handle :logseq-apply-hold [_ _worker _data]
+  (apply-hold/note-apply-hold!))
+
+(defmethod handle :logseq-apply-hold-clear [_ _worker _data]
+  (apply-hold/clear-hold!))
 
 (defmethod handle :export-current-db [_]
   (state/pub-event! [:db/export-sqlite]))

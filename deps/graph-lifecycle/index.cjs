@@ -723,20 +723,62 @@ async function startGraph({ storage, repo, script, owner = 'cli', createEmpty = 
       for (const target of targets) await terminate(ctx, target, false);
       await cleanup(ctx, current, targets);
       const ticket = id();
-      const args = [script, '--repo', `logseq_db_${ctx.repo}`, '--root-dir', ctx.root, '--graphs-dir', ctx.graphsDir, '--lifecycle-dir', ctx.lifecycleDir, '--owner-source', owner,
+      const args = ['--max-old-space-size=8192', script, '--repo', `logseq_db_${ctx.repo}`, '--root-dir', ctx.root, '--graphs-dir', ctx.graphsDir, '--lifecycle-dir', ctx.lifecycleDir, '--owner-source', owner,
         '--admission-ticket', ticket, '--graph-generation', current.generation];
       if (createEmpty) args.push('--create-empty-db');
       args.push(...extraArgs);
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
       if (owner === 'electron' && !extraArgs.includes('--embedding-endpoint')) delete env.LOGSEQ_EMBEDDINGS_URL;
+      const stderrPath = path.join(ctx.graphDir, 'db-worker-stderr.log');
+      let stderrStream = null;
+      // The graph directory may not exist yet. An unhandled stream error would
+      // take down the parent, so only open the log when the directory is there.
+      if (fs.existsSync(ctx.graphDir)) {
+        try {
+          stderrStream = fs.createWriteStream(stderrPath, { flags: 'a' });
+          stderrStream.on('error', () => {});
+          if (typeof stderrStream.unref === 'function') stderrStream.unref();
+          stderrStream.write(`[logseq-worker-spawn] ${new Date().toISOString()} ticket=${ticket} max-old-space-size=8192\n`);
+        } catch (_err) { stderrStream = null; }
+      }
       const child = cp.spawn(process.execPath, args, { detached: owner !== 'electron',
-        stdio: 'ignore', env });
+        stdio: ['ignore', 'ignore', 'pipe'], env });
+      if (child.stderr) {
+        if (stderrStream) {
+          child.stderr.on('data', buf => { try { stderrStream.write(buf); } catch (_w) {} });
+          child.stderr.on('error', () => {});
+        } else {
+          child.stderr.resume();
+        }
+      }
       child.on('error', () => {}); // Readiness or the missing PID reports spawn failure.
       const pid = child.pid;
-      if (!pid || !pidExists(pid)) fail('Worker failed to spawn', 'server-start-failed');
+      if (!pid || !pidExists(pid)) {
+        try { if (stderrStream) stderrStream.end(); } catch (_end) {}
+        fail('Worker failed to spawn', 'server-start-failed');
+      }
       child.unref();
       children.set(ticket, child);
-      child.once('exit', () => children.delete(ticket));
+      child.once('exit', (code, signal) => {
+        children.delete(ticket);
+        const exitLine = `[logseq-worker-exit] ${new Date().toISOString()} pid=${pid} ticket=${ticket} code=${code} signal=${signal}\n`;
+        try { if (stderrStream) stderrStream.write(exitLine); else fs.appendFileSync(stderrPath, exitLine); } catch (_e1) {}
+        try { if (stderrStream) stderrStream.end(); } catch (_e2) {}
+        try {
+          writeJSON(path.join(ctx.dir, 'last-worker-exit.json'),
+            { pid, ticket, code, signal: signal || null, ts: Date.now() });
+        } catch (_e3) {}
+        try {
+          const electron = require('electron');
+          const BW = electron.BrowserWindow || (electron && electron.default && electron.default.BrowserWindow);
+          if (BW && typeof BW.getAllWindows === 'function') {
+            const js = 'window.__logseqWorkerExited=true;window.__logseqApplyHoldUntil=0;if(typeof window.__logseqRetriggerWorkerRecover==="function"){window.__logseqRetriggerWorkerRecover();}';
+            for (const win of BW.getAllWindows()) {
+              try { win.webContents.executeJavaScript(js).catch(() => {}); } catch (_e4) {}
+            }
+          }
+        } catch (_e5) {}
+      });
       const spawned = { ...runtimeRecord({ ...ctx, ticket, generation: current.generation, pid, owner, 'ownership-protocol': PROTOCOL }), parent: process.pid, expires: Date.now() + 30000 };
       current.workers = [spawned];
       try { writeJSON(ctx.stateFile, current); }

@@ -652,8 +652,30 @@
                              (p/then (fn [_] (throw error))))))))
           (p/catch (fn [e] (throw e)))))))
 
+(defn- log-worker-heap!
+  []
+  (try
+    (let [mem (.memoryUsage js/process)
+          heap (.getHeapStatistics (js/require "v8"))]
+      (.write (.-stderr js/process)
+              (str "[logseq-worker-heap] "
+                   (js/JSON.stringify
+                    #js {:pid (.-pid js/process)
+                         :heap_size_limit (.-heap_size_limit heap)
+                         :heapUsed (.-heapUsed mem)
+                         :heapTotal (.-heapTotal mem)
+                         :rss (.-rss mem)
+                         :external (.-external mem)})
+                   "\n")))
+    (catch :default e
+      (try
+        (.write (.-stderr js/process)
+                (str "[logseq-worker-heap-error] " (or (.-message e) (str e)) "\n"))
+        (catch :default _ nil)))))
+
 (defn main
   []
+  (log-worker-heap!)
   (let [{:keys [root-dir repo help? version? owner-source] :as opts}
         (parse-args (.-argv js/process))]
     (when help?

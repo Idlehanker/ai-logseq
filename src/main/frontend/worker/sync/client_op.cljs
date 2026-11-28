@@ -351,7 +351,16 @@
 
 (defn- row->pending-local-tx
   [row]
-  (let [tx-id (parse-uuid-str (aget row "tx_id"))]
+  (let [tx-id (parse-uuid-str (aget row "tx_id"))
+        normalized-raw (aget row "normalized_tx_data")
+        reversed-raw (aget row "reversed_tx_data")
+        normalized-bytes (if (string? normalized-raw) (count normalized-raw) 0)
+        reversed-bytes (if (string? reversed-raw) (count reversed-raw) 0)]
+    (when (or (> normalized-bytes 1000000) (> reversed-bytes 1000000))
+      (log/info :db-sync/pull-apply-pending-row-parse-start
+                {:tx-id tx-id
+                 :normalized-bytes normalized-bytes
+                 :reversed-bytes reversed-bytes}))
     (when tx-id
       {:tx-id tx-id
        :outliner-op (str->kw (aget row "outliner_op"))
