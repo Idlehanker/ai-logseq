@@ -1,6 +1,7 @@
 (ns logseq.graph-parser.text
   "Miscellaneous text util fns for the parser. Used by file and DB graphs"
-  (:require [clojure.set :as set]
+  (:require ["path" :as node-path]
+            [clojure.set :as set]
             [clojure.string :as string]
             [goog.string :as gstring]
             [logseq.common.util :as common-util]
@@ -11,7 +12,23 @@
 
 (def get-file-basename page-ref/get-file-basename)
 
-(def get-page-name page-ref/get-page-name)
+(defn- get-file-rootname
+  "Returns the rootname of a file path. e.g. /a/b/c.md -> c"
+  [path]
+  (when-not (string/blank? path)
+    (.-name (node-path/parse (string/replace path "+" "/")))))
+
+(defn get-page-name
+  "Similar to page-ref/get-page-name but handles format-specific page-refs e.g. org/md"
+  [s]
+  (and (string? s)
+       (or (when-let [[_ label _path] (re-matches page-ref/markdown-page-ref-re s)]
+             (string/trim label))
+           (when-let [[_ path _label] (re-matches #"\[\[(file:.*)\]\[.+?\]\]" s)]
+             (some-> (get-file-rootname path)
+                     (string/replace "." "/")))
+           (-> (re-matches page-ref/page-ref-any-re s)
+               second))))
 
 (def page-ref-un-brackets! page-ref/page-ref-un-brackets!)
 
@@ -58,8 +75,10 @@
     (= v "false")
     false
 
+    ;; only when the number keeps the text: `007` or a too long integer stays text
     (re-find #"^\d+$" v)
-    (parse-long v)))
+    (let [n (parse-long v)]
+      (when (= (str n) v) n))))
 
 (defn- get-ref-from-ast
   [[typ data]]
@@ -75,7 +94,7 @@
       nil)
 
     "Nested_link"
-    (page-ref/get-page-name (:content data))
+    (get-page-name (:content data))
 
     "Tag"
     (if (= "Plain" (ffirst data))
@@ -110,10 +129,9 @@
                k')))
 
 (defn- extract-refs-by-commas
+  "Split comma-separated plain text. Inline parse keeps commas inside [[page, name]]."
   [v format]
-  (let [plains (->> (map first (gp-mldoc/->edn v (gp-mldoc/default-config format)))
-                    first
-                    second
+  (let [plains (->> (gp-mldoc/inline->edn v (gp-mldoc/default-config format))
                     (filter #(and (vector? %) (= "Plain" (first %))))
                     (map second))]
     (set (mapcat sep-by-comma plains))))

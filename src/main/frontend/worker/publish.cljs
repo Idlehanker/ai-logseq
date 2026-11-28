@@ -6,8 +6,8 @@
             [frontend.worker.state :as worker-state]
             [logseq.common.util :as common-util]
             [logseq.db :as ldb]
-            [logseq.db.common.entity-util :as common-entity-util]
             [logseq.db.frontend.content :as db-content]
+            [logseq.db.frontend.entity-util :as entity-util]
             [logseq.db.frontend.property :as db-property]
             [logseq.db.frontend.schema :as db-schema]))
 
@@ -34,11 +34,28 @@
                      eid))
     :else nil))
 
+(def ^:private comments-class-ident :logseq.class/Comments)
+(def ^:private comment-class-ident :logseq.class/Comment)
+
+(defn- comments-area?
+  [db block]
+  (ldb/class-instance? (d/entity db comments-class-ident) block))
+
+(defn- comment-block?
+  [db block]
+  (or (ldb/class-instance? (d/entity db comment-class-ident) block)
+      (comments-area? db (:block/parent block))))
+
+(defn- publishable-block?
+  [db block]
+  (not (or (comments-area? db block)
+           (comment-block? db block))))
+
 (defn- publish-refs-from-blocks
   [db blocks page-entity graph-uuid]
   (let [page-uuid (:block/uuid page-entity)
         page-title (publish-entity-title page-entity)
-        page? (common-entity-util/page? page-entity)
+        page? (entity-util/page? page-entity)
         graph-uuid (str graph-uuid)]
     (mapcat (fn [block]
               (let [block-uuid (:block/uuid block)
@@ -46,8 +63,7 @@
                 (when (and block-uuid-str
                            (or (not page?)
                                (not= block-uuid page-uuid)))
-                  (let [block-content (or (:block/content block)
-                                          (:block/title block)
+                  (let [block-content (or (:block/title block)
                                           (:block/name block)
                                           "")
                         block-format (name (or (:block/format block) :markdown))
@@ -74,7 +90,7 @@
 
 (defn- collect-publish-blocks
   [db entity]
-  (if (common-entity-util/page? entity)
+  (if (entity-util/page? entity)
     (:block/_page entity)
     (ldb/get-block-and-children db (:block/uuid entity))))
 
@@ -90,8 +106,7 @@
 
 (defn- block-search-content
   [block]
-  (let [raw-content (or (:block/content block)
-                        (:block/title block)
+  (let [raw-content (or (:block/title block)
                         (:block/name block)
                         "")
         raw-content (string/trim raw-content)]
@@ -136,6 +151,7 @@
                   uuid (:block/uuid entity)
                   children (when uuid
                              (ldb/get-block-and-children db uuid))
+                  children (filter #(publishable-block? db %) children)
                   child-links (->> children
                                    (map :block/link)
                                    (map publish-ref-eid)
@@ -147,7 +163,7 @@
 (defn- publish-collect-page-eids
   [db entity]
   (let [page-id (:db/id entity)
-        blocks (collect-publish-blocks db entity)
+        blocks (filter #(publishable-block? db %) (collect-publish-blocks db entity))
         embedded-blocks (collect-embedded-blocks db blocks)
         blocks (concat blocks embedded-blocks)
         block-eids (map :db/id blocks)
@@ -208,11 +224,11 @@
                                    (d/datoms db :eavt eid)))
                             eids)
                     (remove (fn [[_e a _v _tx _added]]
-                              (contains? #{:block/tx-id :logseq.property.user/email :logseq.property.embedding/hnsw-label-updated-at} a))))
-        datoms (if (common-entity-util/page? entity)
+                              (contains? #{:block/tx-id :logseq.property.user/email} a))))
+        datoms (if (entity-util/page? entity)
                  raw-datoms
                  (normalize-block-publish-datoms raw-datoms (set (map :db/id blocks)) (:db/id entity)))]
-    {:page (common-entity-util/entity->map entity)
+    {:page (entity-util/entity->map entity)
      :page-uuid (:block/uuid entity)
      :page-title (publish-entity-title entity)
      :graph-uuid (some-> graph-uuid str)

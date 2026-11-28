@@ -1,6 +1,7 @@
 (ns logseq.e2e.rtc-extra-test
   (:require
-   [clojure.test :refer [deftest testing is use-fixtures run-test]]
+   [clojure.test :refer [deftest testing use-fixtures]]
+   [logseq.e2e.api :refer [ls-api-call!]]
    [logseq.e2e.assert :as assert]
    [logseq.e2e.block :as b]
    [logseq.e2e.const :refer [*page1 *page2]]
@@ -12,8 +13,7 @@
    [logseq.e2e.property-basic-test :as property-basic-test]
    [logseq.e2e.rtc :as rtc :refer [validate-graphs-in-2-pw-pages]]
    [logseq.e2e.util :as util]
-   [wally.main :as w]
-   [wally.repl :as repl]))
+   [wally.main :as w]))
 
 (use-fixtures :once
   fixtures/open-2-pages
@@ -150,6 +150,38 @@
           (rtc/wait-tx-update-to @*latest-remote-tx))
         (validate-graphs-in-2-pw-pages)))))
 
+(deftest rtc-property-update-rerenders-mounted-block
+  (testing "a remote property transaction rerenders the mounted block"
+    (let [title "rtc live property block"
+          property-name "rtc-live-property"
+          property-value "rtc remote property value"
+          *block-uuid (atom nil)
+          {:keys [remote-tx]}
+          (w/with-page @*page1
+            (rtc/with-wait-tx-updated
+              (let [block (ls-api-call! :editor.appendBlockInPage title)]
+                (reset! *block-uuid (get block "uuid")))))]
+      (w/with-page @*page2
+        (rtc/wait-tx-update-to remote-tx)
+        (w/wait-for
+         (format "#ls-block-%s .block-title-wrap:text('%s')"
+                 @*block-uuid title)))
+
+      (let [{:keys [remote-tx]}
+            (w/with-page @*page2
+              (rtc/with-wait-tx-updated
+                (ls-api-call! :editor.upsertBlockProperty
+                              @*block-uuid property-name property-value)))]
+        (w/with-page @*page1
+          (rtc/wait-tx-update-to remote-tx)
+          (w/wait-for
+           (format "#ls-block-%s .property-k:text('%s')"
+                   @*block-uuid property-name))
+          (assert/assert-is-visible
+           (format "#ls-block-%s .property-value :text('%s')"
+                   @*block-uuid property-value))))
+      (validate-graphs-in-2-pw-pages))))
+
 (deftest rtc-outliner-test
   (doseq [test-fn [outliner-basic-test/create-test-page-and-insert-blocks
                    outliner-basic-test/indent-and-outdent
@@ -235,43 +267,43 @@ page2:
 
 (deftest rtc-page-test
   (let [prefix "rtc-page-test-"]
-    ;; (testing "create same name page in different clients.
-;; - client1: offline, create page1
-;; - client2: offline, create page1
-;; - restart rtc"
-;;       (rtc/with-stop-restart-rtc
-;;         [@*page1 @*page2]
-;;         [@*page1 (rtc/with-wait-tx-updated (b/new-block "pw1-done-1"))
-;;          @*page2 (rtc/with-wait-tx-updated (b/new-block "pw2-done-1"))]
-;;         (w/with-page @*page1
-;;           (page/new-page (str prefix 1)))
-;;         (w/with-page @*page2
-;;           (page/new-page (str prefix 1))))
-;;       (validate-2-graphs))
+    (testing "create same name page in different clients.
+- client1: offline, create page1
+- client2: offline, create page1
+- restart rtc"
+      (rtc/with-stop-restart-rtc
+        [@*page1 @*page2]
+        [@*page1 (rtc/with-wait-tx-updated (b/new-block "pw1-done-1"))
+         @*page2 (rtc/with-wait-tx-updated (b/new-block "pw2-done-1"))]
+        (w/with-page @*page1
+          (page/new-page (str prefix 1)))
+        (w/with-page @*page2
+          (page/new-page (str prefix 1))))
+      (validate-graphs-in-2-pw-pages))
 
-;;     (testing "
-;; - client1: offline, add blocks on page-2
-;; - client2: offline, delete page-2"
-;;       (let [page-name (str prefix 2)]
-;;         (let [*latest-remote-tx (atom nil)]
-;;           (w/with-page @*page1
-;;             (let [{:keys [_local-tx remote-tx]}
-;;                   (rtc/with-wait-tx-updated
-;;                     (page/new-page page-name))]
-;;               (reset! *latest-remote-tx remote-tx)))
-;;           (w/with-page @*page2
-;;             (rtc/wait-tx-update-to @*latest-remote-tx)))
-;;         (validate-2-graphs)
+    (testing "
+- client1: offline, add blocks on page-2
+- client2: offline, delete page-2"
+      (let [page-name (str prefix 2)]
+        (let [*latest-remote-tx (atom nil)]
+          (w/with-page @*page1
+            (let [{:keys [_local-tx remote-tx]}
+                  (rtc/with-wait-tx-updated
+                    (page/new-page page-name))]
+              (reset! *latest-remote-tx remote-tx)))
+          (w/with-page @*page2
+            (rtc/wait-tx-update-to @*latest-remote-tx)))
+        (validate-graphs-in-2-pw-pages)
 
-;;         (rtc/with-stop-restart-rtc
-;;           [@*page1 @*page2]
-;;           [@*page1 (rtc/with-wait-tx-updated (b/new-block "pw1-done-2"))
-;;            @*page2 (rtc/with-wait-tx-updated (b/new-block "pw2-done-2"))]
-;;           (w/with-page @*page1
-;;             (b/new-blocks (map #(str "block-" %) (range 5))))
-;;           (w/with-page @*page2
-;;             (page/delete-page page-name)))
-;;         (validate-2-graphs)))
+        (rtc/with-stop-restart-rtc
+          [@*page1 @*page2]
+          [@*page1 (rtc/with-wait-tx-updated (b/new-block "pw1-done-2"))
+           @*page2 (rtc/with-wait-tx-updated (b/new-block "pw2-done-2"))]
+          (w/with-page @*page1
+            (b/new-blocks (map #(str "block-" %) (range 5))))
+          (w/with-page @*page2
+            (page/delete-page page-name)))
+        (validate-graphs-in-2-pw-pages)))
     (testing "page rename"
       (let [page-name (str prefix 3)]
         (fixtures/new-logseq-page-in-rtc* page-name)
@@ -292,7 +324,8 @@ page2:
           {:keys [_local-tx remote-tx]}
           (w/with-page @*page1
             (rtc/with-wait-tx-updated
-              (b/new-block long-block-title)))]
+              (b/new-block "")
+              (b/save-block long-block-title)))]
       (w/with-page @*page2
         (rtc/wait-tx-update-to remote-tx))
       (validate-graphs-in-2-pw-pages)

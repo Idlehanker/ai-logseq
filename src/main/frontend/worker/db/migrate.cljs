@@ -5,128 +5,22 @@
             [datascript.core :as d]
             [datascript.impl.entity :as de]
             [frontend.worker-common.util :as worker-util]
-            [frontend.worker.db.rename-db-ident :as rename-db-ident]
+            [lambdaisland.glogi :as log]
             [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
             [logseq.db :as ldb]
+            [logseq.db.common.delete-blocks :as delete-blocks]
+            [logseq.db.common.journal :as db-journal]
+            [logseq.db.common.order :as db-order]
             [logseq.db.frontend.class :as db-class]
             [logseq.db.frontend.property :as db-property]
             [logseq.db.frontend.schema :as db-schema]
             [logseq.db.sqlite.create-graph :as sqlite-create-graph]
-            [logseq.db.sqlite.util :as sqlite-util]))
+            [logseq.db.sqlite.util :as sqlite-util]
+            [logseq.outliner.page :as outliner-page]))
 
 ;; Frontend migrations
 ;; ===================
-
-(defn- rename-properties-fix
-  [db props-to-rename]
-  (let [;; update property title/name
-        ;; don't update :db/ident since it's addressed by `:rename-db-idents`
-        property-tx (map
-                     (fn [[old new]]
-                       (merge {:db/id (:db/id (d/entity db old))}
-                              (when-let [new-title (get-in db-property/built-in-properties [new :title])]
-                                {:block/title new-title
-                                 :block/name (common-util/page-name-sanity-lc new-title)})))
-                     props-to-rename)
-        titles-tx (->> (d/datoms db :avet :block/title)
-                       (keep (fn [d]
-                               (let [title (:v d)]
-                                 (if (string? title)
-                                   (when-let [props (seq (filter (fn [[old _new]] (string/includes? (:v d) (str old))) props-to-rename))]
-                                     (let [title' (reduce (fn [title [old new]]
-                                                            (string/replace title (str old) (str new))) title props)]
-                                       [:db/add (:e d) :block/title title']))
-                                   [:db/retract (:e d) :block/title])))))
-        sorting-tx (->> (d/datoms db :avet :logseq.property.table/sorting)
-                        (keep (fn [d]
-                                (when (coll? (:v d))
-                                  (when-let [props (seq (filter (fn [[old _new]]
-                                                                  (some (fn [item] (= old (:id item))) (:v d))) props-to-rename))]
-                                    (let [value (reduce
-                                                 (fn [sorting [old new]]
-                                                   (mapv
-                                                    (fn [item]
-                                                      (if (= old (:id item))
-                                                        (assoc item :id new)
-                                                        item))
-                                                    sorting))
-                                                 (:v d)
-                                                 props)]
-                                      [:db/add (:e d) :logseq.property.table/sorting value]))))))
-        sized-columns-tx (->> (d/datoms db :avet :logseq.property.table/sized-columns)
-                              (keep (fn [d]
-                                      (when (map? (:v d))
-                                        (when-let [props (seq (filter (fn [[old _new]] (get (:v d) old)) props-to-rename))]
-                                          (let [value (reduce
-                                                       (fn [sizes [old new]]
-                                                         (if-let [size (get sizes old)]
-                                                           (-> sizes
-                                                               (dissoc old)
-                                                               (assoc new size))
-                                                           sizes))
-                                                       (:v d)
-                                                       props)]
-                                            [:db/add (:e d) :logseq.property.table/sized-columns value]))))))
-        hidden-columns-tx (mapcat
-                           (fn [[old new]]
-                             (->> (d/datoms db :avet :logseq.property.table/hidden-columns old)
-                                  (mapcat (fn [d]
-                                            [[:db/retract (:e d) :logseq.property.table/hidden-columns old]
-                                             [:db/add (:e d) :logseq.property.table/hidden-columns new]]))))
-                           props-to-rename)
-        ordered-columns-tx (->> (d/datoms db :avet :logseq.property.table/ordered-columns)
-                                (keep (fn [d]
-                                        (when (coll? (:v d))
-                                          (when-let [props (seq (filter (fn [[old _new]] ((set (:v d)) old)) props-to-rename))]
-                                            (let [value (reduce
-                                                         (fn [col [old new]]
-                                                           (mapv (fn [v] (if (= old v) new v)) col))
-                                                         (:v d)
-                                                         props)]
-                                              [:db/add (:e d) :logseq.property.table/ordered-columns value]))))))
-        filters-tx (->> (d/datoms db :avet :logseq.property.table/filters)
-                        (keep (fn [d]
-                                (let [filters (:filters (:v d))]
-                                  (when (coll? filters)
-                                    (when-let [props (seq (filter (fn [[old _new]]
-                                                                    (some (fn [item] (and (vector? item)
-                                                                                          (= old (first item)))) filters)) props-to-rename))]
-                                      (let [value (update (:v d) :filters
-                                                          (fn [col]
-                                                            (reduce
-                                                             (fn [col [old new]]
-                                                               (mapv (fn [item]
-                                                                       (if (and (vector? item) (= old (first item)))
-                                                                         (vec (cons new (rest item)))
-                                                                         item))
-                                                                     col))
-                                                             col
-                                                             props)))]
-                                        [:db/add (:e d) :logseq.property.table/filters value])))))))]
-    (concat property-tx
-            titles-tx
-            sorting-tx
-            sized-columns-tx
-            hidden-columns-tx
-            ordered-columns-tx
-            filters-tx)))
-
-(defn- rename-properties
-  [props-to-rename {:keys [fix]}]
-  {:rename-db-idents (fn [_db]
-                       (mapv
-                        (fn [[old-ident new-ident]]
-                          {:db-ident-or-block-uuid old-ident
-                           :new-db-ident new-ident})
-                        props-to-rename))
-   :fix (fn [db]
-          (let [common-fix (rename-properties-fix db
-                                                  {:logseq.property.asset/external-src
-                                                   :logseq.property.asset/external-url})
-                additional-fix (when (fn? fix)
-                                 (fix db))]
-            (concat common-fix additional-fix)))})
 
 (defn- add-quick-add-page
   [_db]
@@ -145,15 +39,33 @@
             :block/name (common-util/page-name-sanity-lc (:block/title page))})))
      pages)))
 
+(defn delete-property
+  [db property-key]
+  (let [property-entity (d/entity db property-key)
+        property-page? (ldb/property? property-entity)
+        direct-property-datoms (map
+                                (fn [eid]
+                                  [:db/retract eid property-key])
+                                (d/q '[:find [?e ...]
+                                       :in $ ?property-key
+                                       :where
+                                       [?e ?property-key ?v]]
+                                     db
+                                     property-key))
+        remove-datoms (if property-page?
+                        (outliner-page/build-page-retract-tx db property-entity)
+                        (concat direct-property-datoms
+                                (when property-entity
+                                  [[:db/retractEntity property-key]])))]
+    (->>
+     (concat
+      (delete-blocks/update-refs-history db remove-datoms {})
+      remove-datoms)
+     distinct)))
+
 (defn remove-block-path-refs
   [db]
-  (when (d/entity db :block/path-refs)
-    (let [remove-datoms (->> (d/datoms db :avet :block/path-refs)
-                             (map :e)
-                             (distinct)
-                             (mapv (fn [id]
-                                     [:db/retract id :block/path-refs])))]
-      (conj remove-datoms [:db/retractEntity :block/path-refs]))))
+  (delete-property db :block/path-refs))
 
 (defn- remove-position-property-from-url-properties
   [db]
@@ -166,26 +78,103 @@
 (defn- deprecated-ensure-graph-uuid
   [_db])
 
+(defn- tag-comment-blocks
+  [db]
+  (when (d/entity db :logseq.class/Comments)
+    (->> (d/q '[:find [?comment ...]
+                :where
+                [?comments-area :block/tags :logseq.class/Comments]
+                [?comment :block/parent ?comments-area]]
+              db)
+         (map (fn [comment-id]
+                [:db/add comment-id :block/tags :logseq.class/Comment])))))
+
+(defn- add-single-block-comment-targets
+  [db]
+  (when (d/entity db :logseq.class/Comments)
+    (->> (d/q '[:find ?comments-area-id ?parent-id
+                :where
+                [?comments-area-id :block/tags :logseq.class/Comments]
+                [?comments-area-id :block/parent ?parent-id]]
+              db)
+         (keep (fn [[comments-area-id parent-id]]
+                 (let [comments-area (d/entity db comments-area-id)]
+                   (when-not (seq (:logseq.property.comments/blocks comments-area))
+                     [:db/add comments-area-id :logseq.property.comments/blocks parent-id])))))))
+
+(defn- missing-class-extends?
+  [class]
+  (let [extends (:logseq.property.class/extends class)]
+    (or (nil? extends)
+        (and (coll? extends) (empty? extends)))))
+
+(defn- repair-comment-classes-and-targets
+  [db]
+  (let [root-id (:db/id (d/entity db :logseq.class/Root))]
+    (concat
+     (add-single-block-comment-targets db)
+     (mapcat
+      (fn [class-ident]
+        (when-let [class (d/entity db class-ident)]
+          (concat
+           (when (and root-id (missing-class-extends? class))
+             [[:db/add (:db/id class) :logseq.property.class/extends root-id]])
+           (when (:block/order class)
+             [[:db/retract (:db/id class) :block/order (:block/order class)]]))))
+      [:logseq.class/Comments :logseq.class/Comment]))))
+
+(defn- repair-journal-titles-and-names
+  [db]
+  (db-journal/title-format-tx db))
+
 (def schema-version->updates
   "A vec of tuples defining datascript migrations. Each tuple consists of the
    schema version integer and a migration map. A migration map can have keys of :properties, :classes
-   :rename-db-idents and :fix."
+   and :fix."
   [["65.7" {:fix add-quick-add-page}]
    ["65.8" {:fix add-missing-page-name}]
-   ["65.9" {:properties [:logseq.property.embedding/hnsw-label-updated-at]}]
    ["65.10" {:properties [:block/journal-day :logseq.property.view/sort-groups-by-property :logseq.property.view/sort-groups-desc?]}]
    ["65.11" {:fix remove-block-path-refs}]
    ["65.12" {:fix remove-position-property-from-url-properties}]
    ["65.13" {:properties [:logseq.property.asset/width
                           :logseq.property.asset/height]}]
    ["65.14" {:properties [:logseq.property.asset/external-src]}]
-   ["65.15" (rename-properties {:logseq.property.asset/external-src
-                                :logseq.property.asset/external-url}
-                               {})]
    ["65.16" {:properties [:logseq.property.asset/external-file-name]}]
    ["65.17" {:properties [:logseq.property.publish/published-url]}]
    ["65.18" {:fix deprecated-ensure-graph-uuid}]
-   ["65.19" {:properties [:logseq.property/choice-classes :logseq.property/choice-exclusions]}]])
+   ["65.19" {:properties [:logseq.property/choice-classes :logseq.property/choice-exclusions]}]
+   ["65.20" {:properties [:logseq.property.class/bidirectional-property-title :logseq.property.class/enable-bidirectional?]}]
+   ["65.21" {:properties [:logseq.property.sync/large-title-object]}]
+   ["65.22" {:properties [:logseq.property.reaction/emoji-id
+                          :logseq.property.reaction/target]}]
+   ["65.23" {:properties [:logseq.property.asset/align]}]
+   ["65.24" {:properties [:logseq.property/deleted-at
+                          :logseq.property/deleted-by-ref
+                          :logseq.property.recycle/original-parent
+                          :logseq.property.recycle/original-page
+                          :logseq.property.recycle/original-order]}]
+   ["65.25" {:delete-properties [:block/pre-block?
+                                 :logseq.property.embedding/hnsw-label
+                                 :logseq.property.embedding/hnsw-label-updated-at]}]
+   ["65.26" {:properties [:logseq.property.repeat/repeat-type]}]
+   ["65.27" {:classes [:logseq.class/Comments]
+             :properties [:logseq.property.comments/blocks]}]
+   ["65.28" {:classes [:logseq.class/Comment]
+             :fix tag-comment-blocks}]
+   ["65.29" {:fix add-single-block-comment-targets}]
+   ["65.30" {:properties [:logseq.property/assignee]}]
+   ["65.31" {:properties [:logseq.property.agent/session-id]}]
+   ["65.32" {:fix repair-comment-classes-and-targets}]
+   ["65.33" {:properties [:logseq.property.view/gallery-asset-property
+                          :logseq.property.view/gallery-display-properties
+                          :logseq.property.view/gallery-card-size
+                          :logseq.property.view/gallery-card-width
+                          :logseq.property.view/gallery-card-height]}]
+   ["65.34" {:fix db-order/missing-internal-page-parent-order-tx}]
+   ["65.35" {:delete-properties [:block/scheduled :block/deadline :block/marker
+                                 :block/priority :block/properties-text-values
+                                 :block/invalid-properties]}]
+   ["65.36" {:fix repair-journal-titles-and-names}]])
 
 (let [[major minor] (last (sort (map (comp (juxt :major :minor) db-schema/parse-schema-version first)
                                      schema-version->updates)))]
@@ -269,22 +258,23 @@
                 data)
                (map (fn [m] (dissoc m :db/id))))
 
-        r (d/transact! conn data' {:fix-db? true
-                                   :db-migrate? true})]
+        r (ldb/transact! conn data' {:fix-db? true
+                                     :db-migrate? true})]
     (assoc r :migrate-updates
            ;; fake it as a normal :fix type migration
            {:fix (constantly :ensure-built-in-data-exists!)})))
 
 (defn- upgrade-version!
   "Return tx-data"
-  [conn version {:keys [properties classes rename-db-idents fix] :as migrate-updates}]
+  [conn version {:keys [properties classes fix delete-properties] :as migrate-updates}]
   (let [version (db-schema/parse-schema-version version)
         db @conn
         new-properties (->> (select-keys db-property/built-in-properties properties)
                             ;; property already exists, this should never happen
                             (remove (fn [[k _]]
                                       (when (d/entity db k)
-                                        (assert (str "DB migration: property already exists " k)))))
+                                        (log/warn :db-migrate/property-already-exists {:property k})
+                                        true)))
                             (into {})
                             sqlite-create-graph/build-properties
                             (map (fn [b] (assoc b :logseq.property/built-in? true))))
@@ -299,19 +289,20 @@
         new-class-idents (keep (fn [class]
                                  (when-let [db-ident (:db/ident class)]
                                    {:db/ident db-ident})) new-classes)
-        [rename-db-idents-tx-data rename-db-idents-coll]
-        (when rename-db-idents
-          (rename-db-ident/rename-db-idents-migration-tx-data db rename-db-idents))
         fixes (when (fn? fix)
                 (fix db))
-        tx-data (concat new-class-idents new-properties new-classes rename-db-idents-tx-data fixes)
+        delete-properties-tx (mapcat
+                               (fn [property]
+                                 (delete-property db property))
+                               delete-properties)
+        tx-data (concat new-class-idents new-properties new-classes fixes delete-properties-tx)
         tx-data' (concat
                   [(sqlite-util/kv :logseq.kv/schema-version version)]
                   tx-data)
         r (ldb/transact! conn tx-data' {:db-migrate? true
-                                        :skip-validate-db? true})
-        migrate-updates (cond-> migrate-updates
-                          rename-db-idents (assoc :rename-db-idents rename-db-idents-coll))]
+                                        :skip-validate-db? true})]
+    (doseq [order (keep :block/order fixes)]
+      (db-order/reset-max-key! order))
     (println "DB schema migrated to" version)
     (assoc r :migrate-updates migrate-updates)))
 

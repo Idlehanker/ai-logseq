@@ -5,7 +5,9 @@
             [datascript.impl.entity :as de]
             [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
+            [logseq.common.util.date-time :as date-time-util]
             [logseq.common.util.namespace :as ns-util]
+            [logseq.common.uuid :as common-uuid]
             [logseq.db :as ldb]
             [logseq.db.common.entity-plus :as entity-plus]
             [logseq.db.common.order :as db-order]
@@ -17,10 +19,12 @@
             [logseq.db.frontend.property.build :as db-property-build]
             [logseq.graph-parser.block :as gp-block]
             [logseq.graph-parser.text :as text]
+            [logseq.outliner.recycle :as outliner-recycle]
+            [logseq.outliner.tx-meta :as outliner-tx-meta]
             [logseq.outliner.validate :as outliner-validate]))
 
-(defn- db-refs->page
-  "Replace [[page name]] with page name"
+(defn- page-ref-rewrite-targets
+  "Collect entities that reference `page-entity` via node refs and need title rewrite."
   [page-entity]
   (let [refs (->> (:block/_refs page-entity)
                   ;; remove child or self that refed this page
@@ -28,87 +32,230 @@
                             (or (= (:db/id ref) (:db/id page-entity))
                                 (= (:db/id (:block/page ref)) (:db/id page-entity))))))
         id-ref->page #(db-content/content-id-ref->page % [page-entity])]
-    (when (seq refs)
-      (let [tx-data (mapcat (fn [{:block/keys [raw-title] :as ref}]
-                              ;; block content
-                              (when raw-title
-                                (let [content' (id-ref->page raw-title)
-                                      content-tx (when (not= raw-title content')
-                                                   {:db/id (:db/id ref)
-                                                    :block/title content'})
-                                      tx content-tx]
-                                  (concat
-                                   [[:db/retract (:db/id ref) :block/refs (:db/id page-entity)]]
-                                   (when tx [tx]))))) refs)]
-        tx-data))))
+    (->> refs
+         (keep (fn [ref]
+                 (let [raw-title (:block/raw-title ref)
+                       block-uuid (:block/uuid ref)]
+                   (when raw-title
+                     (let [content' (id-ref->page raw-title)]
+                       (when (not= raw-title content')
+                         (let [remaining-refs (->> (:block/refs ref)
+                                                   (remove (fn [ref']
+                                                             (= (:db/id ref') (:db/id page-entity))))
+                                                   vec)]
+                           {:ref-id (:db/id ref)
+                            :ref-uuid block-uuid
+                            :title content'
+                            :refs remaining-refs})))))))
+         seq)))
+
+(defn- db-refs->page
+  "Replace [[page name]] with page name."
+  [page-entity]
+  (let [page-id (:db/id page-entity)]
+    (some->> (page-ref-rewrite-targets page-entity)
+             (mapcat (fn [{:keys [ref-id title]}]
+                       [[:db/retract ref-id :block/refs page-id]
+                        {:db/id ref-id
+                         :block/title title}])))))
+
+(defn- db-refs->page-save-ops
+  [page-entity]
+  (some->> (page-ref-rewrite-targets page-entity)
+           (keep (fn [{:keys [ref-uuid title refs]}]
+                   (when ref-uuid
+                     [:save-block [{:block/uuid ref-uuid
+                                    :block/title title
+                                    :block/refs refs}
+                                   {}]])))
+           seq
+           vec))
+
+(defn ^:api build-page-retract-tx
+  "Build cleanup tx-data for deleting a schema page.
+   This is pure and can be reused by sync repair."
+  [db page & [{:keys [include-page-retract? today-page?]
+               :or {include-page-retract? true}}]]
+  (let [page-id (:db/id page)
+        page-blocks-tx-data (->> (:block/_page page)
+                                 (keep (fn [block]
+                                         (when (d/entity db [:block/uuid (:block/uuid block)])
+                                           [:db/retractEntity [:block/uuid (:block/uuid block)]]))))
+        property-pair-tx-data (when (ldb/property? page)
+                                (->> (d/datoms db :avet (:db/ident page))
+                                     (map (fn [d] [:db/retract (:e d) (:a d) (:v d)]))))
+        restore-class-parent-tx (when (ldb/class? page)
+                                  (->> (filter ldb/class? (:logseq.property.class/_extends page))
+                                       (map (fn [p]
+                                              {:db/id (:db/id p)
+                                               :logseq.property.class/extends :logseq.class/Root}))))
+        page-tx (when (and include-page-retract?
+                           (d/entity db page-id))
+                  [[:db/retractEntity page-id]])]
+    (if today-page?
+      page-blocks-tx-data
+      (concat page-blocks-tx-data
+              property-pair-tx-data
+              restore-class-parent-tx
+              (db-refs->page page)
+              page-tx))))
 
 (defn delete!
   "Deletes a page. Returns true if able to delete page. If unable to delete,
-  calls error-handler fn and returns false"
-  [conn page-uuid & {:keys [persist-op? rename? error-handler]
+  calls error-handler fn and returns false.
+  Rules:
+  1. today page content is truncated but the page itself can't be deleted
+  2. properties and tags will be hard retracted
+  3. other pages will be moved to Recycle"
+  [conn page-uuid & {:keys [persist-op? rename? error-handler deleted-by-uuid now-ms]
                      :or {persist-op? true
                           error-handler (fn [{:keys [msg]}] (js/console.error msg))}}]
   (assert (uuid? page-uuid) (str ::delete! " wrong page-uuid: " (if page-uuid page-uuid "nil")))
   (when page-uuid
     (when-let [page (d/entity @conn [:block/uuid page-uuid])]
-      (let [blocks (:block/_page page)
-            truncate-blocks-tx-data (mapv
-                                     (fn [block]
-                                       [:db.fn/retractEntity [:block/uuid (:block/uuid block)]])
-                                     blocks)]
+      (let [today-page? (when-let [day (:block/journal-day page)]
+                          (= (date-time-util/ms->journal-day (js/Date.)) day))
+            tx-meta (cond-> (outliner-tx-meta/ensure-outliner-ops
+                             {:outliner-op :delete-page
+                              :deleted-page (:block/title page)
+                              :persist-op? persist-op?}
+                             [:delete-page [page-uuid {:deleted-by-uuid deleted-by-uuid
+                                                       :now-ms now-ms}]])
+                      rename?
+                      (assoc :source-outliner-op :rename-page))]
         ;; TODO: maybe we should add $$$favorites to built-in pages?
-        (if (or (ldb/built-in? page) (ldb/hidden? page))
+        (cond
+          (or (ldb/built-in? page) (ldb/hidden? page))
           (do
             (error-handler {:msg "Built-in page cannot be deleted"})
             false)
-          (let [delete-property-tx (when (ldb/property? page)
-                                     (concat
-                                      (let [datoms (d/datoms @conn :avet (:db/ident page))]
-                                        (map (fn [d] [:db/retract (:e d) (:a d)]) datoms))
-                                      (map (fn [d] [:db/retractEntity (:e d)])
-                                           (d/datoms @conn :avet :logseq.property.history/property (:db/ident page)))))
-                delete-page-tx (concat (db-refs->page page)
-                                       delete-property-tx
-                                       [[:db.fn/retractEntity (:db/id page)]])
-                restore-class-parent-tx (->> (filter ldb/class? (:logseq.property.class/_extends page))
-                                             (map (fn [p]
-                                                    {:db/id (:db/id p)
-                                                     :logseq.property.class/extends :logseq.class/Root})))
-                tx-data (concat truncate-blocks-tx-data
-                                restore-class-parent-tx
-                                delete-page-tx)]
 
-            (ldb/transact! conn tx-data
-                           (cond-> {:outliner-op :delete-page
-                                    :deleted-page (str (:block/uuid page))
-                                    :persist-op? persist-op?}
-                             rename?
-                             (assoc :real-outliner-op :rename-page)))
+          today-page?
+          (let [tx-data (build-page-retract-tx @conn page {:today-page? true})]
+            (when (seq tx-data)
+              (ldb/transact! conn tx-data tx-meta))
+            {:truncated? true})
+
+          (or (ldb/class? page) (ldb/property? page))
+          (let [tx-data (build-page-retract-tx @conn page {})]
+            (ldb/transact! conn tx-data tx-meta)
+            true)
+
+          :else
+          (let [ref-rewrite-tx-data (db-refs->page page)
+                ref-rewrite-save-ops (db-refs->page-save-ops page)
+                tx-data (concat ref-rewrite-tx-data
+                                (outliner-recycle/recycle-page-tx-data @conn page {:deleted-by-uuid deleted-by-uuid
+                                                                                   :now-ms now-ms}))
+                tx-meta' (cond-> tx-meta
+                           (seq ref-rewrite-save-ops)
+                           (update :outliner-ops (fnil into []) ref-rewrite-save-ops))]
+            (when (seq tx-data)
+              (ldb/transact! conn tx-data tx-meta'))
             true))))))
 
-(defn- build-page-tx [db properties page {:keys [whiteboard? class? tags class-ident-namespace]}]
+(defn- throw-private-create-page-tag
+  [tag-title]
+  (throw (ex-info (str "New page can't set built-in tags: " (pr-str tag-title))
+                  {:type :notification
+                   :payload {:message (str "New page can't set built-in tags: " (pr-str tag-title))
+                             :i18n-key :page.validation/cant-set-built-in-tags
+                             :i18n-args [(pr-str tag-title)]
+                             :type :error}})))
+
+(defn- disallowed-private-create-page-tag?
+  "Private tags cannot be applied to a new page. #Page is allowed because new
+  pages already have it as their type tag."
+  [ent]
+  (contains? (disj ldb/private-tags :logseq.class/Page) (:db/ident ent)))
+
+(defn- existing-class-for-title
+  [db title]
+  (when (string? title)
+    (some->> (ldb/page-exists? db title #{:logseq.class/Tag})
+             first
+             (d/entity db))))
+
+(defn- resolve-create-page-tag
+  "Resolve a tag passed to page create.
+
+  Ctrl-K `Foo #Tag` parses the tag without a db, so the tag map has a new uuid
+  and no :db/ident. Creating a user class from that map would duplicate the
+  built-in Tag class and fail graph validation. Look up an existing class by
+  uuid or ident first; fall back to title only when ident is missing; reject
+  private built-in tags; reuse public classes."
+  [db tag]
+  (let [v (cond
+            (uuid? tag) (d/entity db [:block/uuid tag])
+            (keyword? tag) (d/entity db tag)
+            :else tag)]
+    (cond
+      (de/entity? v)
+      (do
+        (when (disallowed-private-create-page-tag? v)
+          (throw-private-create-page-tag (:block/title v)))
+        (:db/id v))
+
+      (map? v)
+      (let [by-uuid (when (:block/uuid v)
+                      (d/entity db [:block/uuid (:block/uuid v)]))
+            by-ident (when-let [ident (:db/ident v)]
+                       (d/entity db ident))
+            existing (or by-uuid
+                         by-ident
+                         (when (nil? (:db/ident v))
+                           (existing-class-for-title db (:block/title v))))]
+        (cond
+          existing
+          (do
+            (when (disallowed-private-create-page-tag? existing)
+              (throw-private-create-page-tag (:block/title existing)))
+            (if by-uuid v (:db/id existing)))
+
+          :else
+          ;; Parsed tags from a db-less frontend parse can carry file-graph
+          ;; :block/type, which is invalid on a class page.
+          (db-class/build-new-class db (dissoc v :block/type))))
+
+      :else
+      v)))
+
+(defn- resolved-tag-ident
+  [db tag]
+  (cond
+    (keyword? tag)
+    tag
+
+    (integer? tag)
+    (:db/ident (d/entity db tag))
+
+    (map? tag)
+    (or (:db/ident tag)
+        (:db/ident (d/entity db (:db/id tag)))
+        (when-let [block-uuid (:block/uuid tag)]
+          (:db/ident (d/entity db [:block/uuid block-uuid]))))
+
+    :else
+    nil))
+
+(defn- resolve-create-page-tags
+  [db tags]
+  (let [normalized-tags (cond
+                          (nil? tags) []
+                          (and (seq tags) (every? uuid? tags))
+                          (mapv (fn [id] (d/entity db [:block/uuid id])) tags)
+                          :else (vec tags))]
+    (mapv #(resolve-create-page-tag db %) normalized-tags)))
+
+(defn- build-page-tx [db properties page {:keys [class? tags class-ident-namespace]}]
   (when (:block/uuid page)
-    (let [type-tag (cond class? :logseq.class/Tag
-                         whiteboard? :logseq.class/Whiteboard
-                         :else :logseq.class/Page)
-          tags' (if (:block/journal-day page) tags (conj tags type-tag))
+    (let [type-tag (if class? :logseq.class/Tag :logseq.class/Page)
+          tags' (if (:block/journal-day page)
+                  (or tags [])
+                  (conj (vec (or tags [])) type-tag))
           page' (update page :block/tags
                         (fnil into [])
-                        (mapv (fn [tag]
-                                (let [v (if (uuid? tag)
-                                          (d/entity db [:block/uuid tag])
-                                          tag)]
-                                  (cond (de/entity? v)
-                                        (:db/id v)
-                                        ;; tx map
-                                        (map? v)
-                                        ;; Handle adding :db/ident if a new tag
-                                        (if (d/entity db [:block/uuid (:block/uuid v)])
-                                          v
-                                          (db-class/build-new-class db v))
-                                        :else
-                                        v)))
-                              tags'))
+                        tags')
           property-vals-tx-m
           ;; Builds property values for built-in properties like logseq.property.pdf/file
           (db-property-build/build-property-values-tx-m
@@ -136,11 +283,9 @@
 ;; TODO: Revisit title cleanup as this was copied from file implementation
 (defn ^:api sanitize-title
   [title]
-  (let [title      (-> (string/trim title)
-                       (text/page-ref-un-brackets!)
-                        ;; remove `#` from tags
-                       (string/replace #"^#+" ""))
-        title      (common-util/remove-boundary-slashes title)]
+  (let [title (-> (string/trim title)
+                  (text/page-ref-un-brackets!))
+        title (common-util/remove-boundary-slashes title)]
     title))
 
 (defn- get-page-by-parent-name
@@ -198,13 +343,15 @@
            (and (not class?) (not (every? ldb/internal-page? pages)))
            (throw (ex-info "Cannot create this page unless all parents are pages"
                            {:type :notification
-                            :payload {:message "Cannot create this page unless all parents are pages"
+                            :payload {:message "Cannot create this page unless all parents are pages."
+                                      :i18n-key :page.validation/parents-must-be-pages
                                       :type :warning}}))
 
            (and class? (not (every? ldb/class? pages)))
            (throw (ex-info "Cannot create this tag unless all parents are tags"
                            {:type :notification
-                            :payload {:message "Cannot create this tag unless all parents are tags"
+                            :payload {:message "Cannot create this tag unless all parents are tags."
+                                      :i18n-key :class.validation/parents-must-be-tags
                                       :type :warning}}))
 
            :else
@@ -237,42 +384,54 @@
   "Pure function without side effects"
   [db title*
    {uuid' :uuid
-    :keys [tags properties persist-op? whiteboard?
-           class? today-journal? split-namespace? class-ident-namespace]
+    :keys [tags properties persist-op?
+           class? journal? today-journal? split-namespace? class-ident-namespace
+           encrypted-title? encrypted-name]
     :or   {properties               nil
            persist-op?              true}
     :as options}]
   (let [date-formatter (:logseq.property.journal/title-format (entity-plus/entity-memoized db :logseq.class/Journal))
-        tags (if (every? uuid? tags)
-               (map (fn [id] (d/entity db [:block/uuid id])) tags)
-               tags)
-        class? (or class? (some (fn [t] (= :logseq.class/Tag (:db/ident t))) tags))
+        resolved-tags (resolve-create-page-tags db tags)
+        class? (or class? (some (fn [t] (= :logseq.class/Tag (resolved-tag-ident db t))) resolved-tags))
         class-ident-namespace? (and class? class-ident-namespace (string? class-ident-namespace))
-        title (sanitize-title title*)
+        title (if encrypted-title? title* (sanitize-title title*))
+        _ (when-not encrypted-title?
+            (outliner-validate/validate-page-title-no-hashtag title {:node {:block/title title}}))
         types (cond class?
                     #{:logseq.class/Tag}
-                    whiteboard?
-                    #{:logseq.class/Whiteboard}
-                    today-journal?
+                    (or journal? today-journal?)
                     #{:logseq.class/Journal}
-                    (seq tags)
-                    (set (map :db/ident tags))
+                    (seq resolved-tags)
+                    (set (keep #(resolved-tag-ident db %) resolved-tags))
                     :else
                     #{:logseq.class/Page})
         existing-names-page (ldb/page-exists? db title types)
-        existing-page-id (some->> existing-names-page
-                                  (filter #(try (when-let [e (and class-ident-namespace? (d/entity db %))]
-                                                  (let [ns' (namespace (:db/ident e))]
-                                                    (= (str ns') class-ident-namespace)))
-                                                (catch :default _ false)))
-                                  (first))
-        existing-page (some->> existing-page-id (d/entity db))]
-    (if (and existing-page (not (:block/parent existing-page)))
+        journal-page-uuid (some-> (gp-block/page-name->map title db false date-formatter
+                                                           {:class? class?
+                                                            :skip-existing-page-check? true})
+                                  :block/uuid)
+        existing-page-by-journal-uuid (when (uuid? journal-page-uuid)
+                                        (d/entity db [:block/uuid journal-page-uuid]))
+        existing-page-id (if class-ident-namespace?
+                           (some->> existing-names-page
+                                    (filter #(try (when-let [e (d/entity db %)]
+                                                    (let [ns' (namespace (:db/ident e))]
+                                                      (= (str ns') class-ident-namespace)))
+                                                  (catch :default _ false)))
+                                    (first))
+                           (first existing-names-page))
+        existing-page (or (some->> existing-page-id (d/entity db))
+                          existing-page-by-journal-uuid)]
+    (if (and existing-page
+             (or (:block/journal-day existing-page)
+                 (not (:block/parent existing-page))
+                 (ldb/recycled? existing-page)))
       (let [tx-meta {:persist-op? persist-op?
                      :outliner-op :save-block}]
-        (if (and class?
-                 (not (ldb/class? existing-page))
-                 (ldb/internal-page? existing-page))
+        (cond
+          (and class?
+               (not (ldb/class? existing-page))
+               (ldb/internal-page? existing-page))
           ;; Convert existing page to class
           (let [tx-data [(merge (db-class/build-new-class db
                                                           (select-keys existing-page [:block/title :block/uuid :block/created-at])
@@ -284,35 +443,62 @@
              :tx-data tx-data
              :page-uuid (:block/uuid existing-page)
              :title (:block/title existing-page)})
+
+          (ldb/recycled? existing-page)
+          (let [options' (assoc options :uuid (:block/uuid existing-page))
+                tx-meta' (outliner-tx-meta/ensure-outliner-ops
+                          {:persist-op? persist-op?
+                           :outliner-op :create-page}
+                          [:create-page [title options']])]
+            {:tx-meta tx-meta'
+             :tx-data (outliner-recycle/restore-tx-data db existing-page)
+             :page-uuid (:block/uuid existing-page)
+             :title (:block/title existing-page)})
+
           ;; Just return existing page info
+          :else
           {:page-uuid (:block/uuid existing-page)
            :title (:block/title existing-page)}))
-      (let [page (gp-block/page-name->map title db true date-formatter
-                                          {:class? class?
-                                           :page-uuid (when (uuid? uuid') uuid')
-                                           :skip-existing-page-check? true})
-            [page parents'] (if (and (text/namespace-page? title) split-namespace?)
+      (let [page (cond-> (gp-block/page-name->map title db true date-formatter
+                                                {:class? class?
+                                                 :page-uuid (when (uuid? uuid') uuid')
+                                                 :skip-existing-page-check? true})
+                   encrypted-title? (assoc :block/name encrypted-name))
+            [page parents'] (if (and (not (:block/journal-day page))
+                                     (not encrypted-title?)
+                                     (text/namespace-page? title)
+                                     split-namespace?)
                               (let [pages (split-namespace-pages db page date-formatter class?)]
                                 [(last pages) (butlast pages)])
                               [page nil])]
         (when (and page (or (nil? (:db/ident page))
                             ;; New page creation must not override built-in entities
                             (not (db-malli-schema/internal-ident? (:db/ident page)))))
-          ;; Don't validate journal names because they can have '/'
-          (when-not (or (contains? types :logseq.class/Journal)
+          ;; Don't validate journal names because they can have '/', nor
+          ;; encrypted titles which are opaque ciphertext packages
+          (when-not (or encrypted-title?
+                        (contains? types :logseq.class/Journal)
                         (contains? (set (:block/tags page)) :logseq.class/Journal))
             (outliner-validate/validate-page-title-characters (str (:block/title page)) {:node page})
             (doseq [parent parents']
               (outliner-validate/validate-page-title-characters (str (:block/title parent)) {:node parent})))
 
-          (let [page-uuid (:block/uuid page)
-                page-txs (build-page-tx db properties page (select-keys options [:whiteboard? :class? :tags :class-ident-namespace]))
+          (let [page-uuid (if-let [journal-day (:block/journal-day page)]
+                            (common-uuid/gen-uuid :journal-page-uuid journal-day)
+                            (:block/uuid page))
+                page (assoc page :block/uuid page-uuid)
+                page-txs (build-page-tx db properties page
+                                        {:class? class?
+                                         :tags resolved-tags
+                                         :class-ident-namespace class-ident-namespace})
                 txs (concat
                      ;; transact doesn't support entities
                      (remove de/entity? parents')
                      page-txs)
-                tx-meta (cond-> {:persist-op? persist-op?
-                                 :outliner-op :create-page}
+                tx-meta (cond-> (outliner-tx-meta/ensure-outliner-ops
+                                 {:persist-op? persist-op?
+                                  :outliner-op :create-page}
+                                 [:create-page [title options]])
                           today-journal?
                           (assoc :create-today-journal? true
                                  :today-journal-name title))]
@@ -323,7 +509,7 @@
 
 (defn create!
   [conn title opts]
-  (let [{:keys [tx-meta tx-data title' page-uuid]} (create @conn title opts)]
+  (let [{:keys [tx-meta tx-data title page-uuid]} (create @conn title opts)]
     (when (seq tx-data)
       (ldb/transact! conn tx-data tx-meta))
-    [title' page-uuid]))
+    [title page-uuid]))

@@ -1,4 +1,5 @@
 (ns logseq.publish.index
+  "Builds indices from payloads for features like tagged nodes"
   (:require [clojure.string :as string]
             [logseq.publish.model :as publish-model]))
 
@@ -9,8 +10,7 @@
                             (when (and (= (:block/page entity) page-eid)
                                        (not= (:block/uuid entity) page-uuid))
                               (let [block-uuid (some-> (:block/uuid entity) str)
-                                    block-content (or (:block/content entity)
-                                                      (:block/title entity)
+                                    block-content (or (:block/title entity)
                                                       (:block/name entity)
                                                       "")
                                     block-format (name (or (:block/format entity) :markdown))
@@ -72,8 +72,7 @@
                                            (not= (:block/uuid entity) page-uuid)
                                            (not (:logseq.property/created-from-property entity)))
                                   (let [block-uuid (some-> (:block/uuid entity) str)
-                                        block-content (or (:block/content entity)
-                                                          (:block/title entity)
+                                        block-content (or (:block/title entity)
                                                           (:block/name entity)
                                                           "")
                                         block-format (name (or (:block/format entity) :markdown))

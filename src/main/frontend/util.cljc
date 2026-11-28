@@ -7,13 +7,11 @@
                      ["@capacitor/clipboard" :as CapacitorClipboard]
                      ["@capacitor/core" :refer [Capacitor]]
                      ["@capacitor/status-bar" :refer [^js StatusBar Style]]
-                     ["grapheme-splitter" :as GraphemeSplitter]
                      ["path-complete-extname" :as pathCompleteExtname]
                      ["semver" :as semver]
                      [cljs-bean.core :as bean]
                      [cljs-time.core :as t]
                      [clojure.pprint]
-                     [datascript.impl.entity :as de]
                      [dommy.core :as d]
                      [frontend.loader :refer [load]]
                      [frontend.mobile.util :as mobile-util]
@@ -24,8 +22,7 @@
                      [goog.userAgent]
                      [logseq.common.config :as common-config]
                      [logseq.common.util :as common-util]
-                     [promesa.core :as p]
-                     [rum.core :as rum]))
+                     [promesa.core :as p]))
   #?(:cljs (:import [goog.async Debouncer]))
   (:require
    [clojure.pprint]
@@ -102,11 +99,6 @@
                (gdom/getElementByClass "sidebar-item-list")
                (app-scroll-container-node))))))
 #?(:cljs (defonce el-visible-in-viewport? utils/elementIsVisibleInViewport))
-#?(:cljs (defonce convert-to-roman utils/convertToRoman))
-#?(:cljs (defonce convert-to-letters utils/convertToLetters))
-#?(:cljs (defonce hsl2hex utils/hsl2hex))
-#?(:cljs (defonce base64string-to-unit8array utils/base64ToUint8Array))
-
 #?(:cljs (def string-join-path common-util/string-join-path))
 
 #?(:cljs
@@ -162,8 +154,10 @@
 #?(:cljs
    (defn set-change-value
      "compatible change event for React"
-     [node value]
-     (utils/triggerInputChange node value)))
+     ([node value]
+      (utils/triggerInputChange node value))
+     ([node value caret-pos]
+      (utils/triggerInputChange node value caret-pos))))
 
 #?(:cljs
    (defn p-handle
@@ -193,10 +187,6 @@
      []
      (p/do!
       (.setStyle StatusBar (clj->js {:style (.-Dark Style)})))))
-
-(defn find-first
-  [pred coll]
-  (first (filter pred coll)))
 
 (defn find-index
   "Find first index of an element in list"
@@ -341,10 +331,21 @@
     (.-selectionDirection input)))
 
 #?(:cljs
+   (defonce ^:private ^js grapheme-segmenter
+     (when (gobj/getValueByKeys js/globalThis "Intl" "Segmenter")
+       (js/Intl.Segmenter. "und" #js {:granularity "grapheme"}))))
+
+#?(:cljs
+   (defn- split-grapheme-clusters
+     [s]
+     (if grapheme-segmenter
+       (mapv #(.-segment ^js %) (js/Array.from (.segment grapheme-segmenter s)))
+       (vec (js/Array.from s)))))
+
+#?(:cljs
    (defn split-graphemes
      [s]
-     (let [^js splitter (GraphemeSplitter.)]
-       (.splitGraphemes splitter s))))
+     (split-grapheme-clusters s)))
 
 #?(:cljs
    (defn get-graphemes-pos
@@ -352,8 +353,7 @@
 
       multi-char count as 1, like emoji characters"
      [s from-index]
-     (let [^js splitter (GraphemeSplitter.)]
-       (.countGraphemes splitter (subs s 0 from-index)))))
+     (count (split-grapheme-clusters (subs s 0 from-index)))))
 
 #?(:cljs
    (defn get-line-pos
@@ -362,27 +362,10 @@
 
       multi-char count as 1, like emoji characters"
      [s from-newline-index]
-     (let [^js splitter (GraphemeSplitter.)
-           last-newline-pos (string/last-index-of s \newline (dec from-newline-index))
+     (let [last-newline-pos (string/last-index-of s \newline (dec from-newline-index))
            before-last-newline-length (or last-newline-pos -1)
            last-newline-content (subs s (inc before-last-newline-length) from-newline-index)]
-       (.countGraphemes splitter last-newline-content))))
-
-#?(:cljs
-   (defn get-text-range
-     "Return the substring of the first grapheme-num characters of s if first-line? is true,
-      otherwise return the substring of s before the last \n and the first grapheme-num characters.
-
-      grapheme-num treats multi-char as 1, like emoji characters"
-     [s grapheme-num first-line?]
-     (let [newline-pos (if first-line?
-                         0
-                         (inc (or (string/last-index-of s \newline) -1)))
-           ^js splitter (GraphemeSplitter.)
-           ^js newline-graphemes (.splitGraphemes splitter (subs s newline-pos))
-           ^js newline-graphemes (.slice newline-graphemes 0 grapheme-num)
-           content (.join newline-graphemes "")]
-       (subs s 0 (+ newline-pos (count content))))))
+       (count (split-grapheme-clusters last-newline-content)))))
 
 #?(:cljs
    (defn stop [e]
@@ -615,9 +598,9 @@
        (if-let [input (and (>= len 2) (<= current-pos len)
                            (.substring input (max (- current-pos 20) 0) current-pos))]
          (try
-           (let [^js splitter (GraphemeSplitter.)
-                 ^js input' (.splitGraphemes splitter input)]
-             (- current-pos (.-length (.pop input'))))
+           (if-let [last-grapheme (peek (split-grapheme-clusters input))]
+             (- current-pos (.-length last-grapheme))
+             (dec current-pos))
            (catch :default e
              (js/console.error e)
              (dec current-pos)))
@@ -632,9 +615,9 @@
        (if-let [input (and (>= len 2) (<= current-pos len)
                            (.substr input current-pos 20))]
          (try
-           (let [^js splitter (GraphemeSplitter.)
-                 ^js input (.splitGraphemes splitter input)]
-             (+ current-pos (.-length (.shift input))))
+           (if-let [first-grapheme (first (split-grapheme-clusters input))]
+             (+ current-pos (.-length first-grapheme))
+             (inc current-pos))
            (catch :default e
              (js/console.error e)
              (inc current-pos)))
@@ -731,6 +714,30 @@
           (remove (fn [b] (d/has-class? b "property-value-container"))))))
 
 #?(:cljs
+   (defn property-value-inner-block
+     "The real `.ls-block[blockid]` inside a property-value wrapper, if any."
+     [node]
+     (when (and node (d/has-class? node "property-value-container"))
+       (.querySelector node ".ls-block[blockid]"))))
+
+#?(:cljs
+   (defn unwrap-property-value-container
+     "Map a selected property-value wrapper to its inner block."
+     [node]
+     (or (property-value-inner-block node) node)))
+
+#?(:cljs
+   (defn selection-node-block-id
+     "Block UUID for a selected node, including text property-value wrappers."
+     [node]
+     (when (some-> node .-getAttribute)
+       (when-let [id (or (d/attr node "blockid")
+                         (some-> (property-value-inner-block node)
+                                 (d/attr "blockid")))]
+         (when (uuid-string? (str id))
+           (uuid id))))))
+
+#?(:cljs
    (defn get-selected-text
      []
      (utils/getSelectionText)))
@@ -747,21 +754,18 @@
 
 #?(:cljs
    (defn copy-to-clipboard!
-     [text & {:keys [graph html blocks embed-block? owner-window]}]
-     (let [blocks (map (fn [block] (if (de/entity? block)
-                                     (-> (into {} block)
-                                         ;; FIXME: why :db/id is not included?
-                                         (assoc :db/id (:db/id block)))
-                                     block)) blocks)
+     [text & {:keys [graph html blocks embed-block? owner-window op]}]
+     (let [blocks (map identity blocks)
            data (clj->js
                  (common-util/remove-nils-non-nested
                   {:text text
                    :html html
                    :blocks (when (and graph (seq blocks))
                              (pr-str
-                              {:graph graph
+                               {:graph graph
                                :embed-block? embed-block?
-                               :blocks (mapv #(dissoc % :block.temp/load-status %) blocks)}))}))]
+                               :op op
+                               :blocks (vec blocks)}))}))]
        (if owner-window
          (write-clipboard data owner-window)
          (write-clipboard data)))))
@@ -777,9 +781,7 @@
    (defn react
      [ref]
      (when ref
-       (if rum/*reactions*
-         (rum/react ref)
-         @ref))))
+       @ref)))
 
 #?(:cljs
    (def time-ms common-util/time-ms))
@@ -790,9 +792,6 @@
     (println (str "Debug " k))
     (time (reset! result (doall (f))))
     @result))
-
-#?(:cljs
-   (def concat-without-nil common-util/concat-without-nil))
 
 #?(:cljs
    (defn set-title!
@@ -836,11 +835,11 @@
                         (skip-same-top-blocks blocks block)
                         blocks)
                        exclude-property?
-                       (remove (fn [node] (d/has-class? node "property-value-container"))))]
-          (when-let [index (.indexOf blocks block)]
-            (let [idx (dec index)]
-              (when (>= idx 0)
-                (nth-safe blocks idx)))))))))
+                       (remove (fn [node] (d/has-class? node "property-value-container"))))
+              index (.indexOf blocks block)]
+          ;; a block no longer in the page has no neighbour
+          (when (pos? index)
+            (nth-safe blocks (dec index))))))))
 
 #?(:cljs
    (defn get-prev-block-non-collapsed-non-embed
@@ -848,10 +847,10 @@
      (when-let [blocks (->> (get-blocks-noncollapse)
                             remove-embedded-blocks
                             remove-property-value-blocks)]
-       (when-let [index (.indexOf blocks block)]
-         (let [idx (dec index)]
-           (when (>= idx 0)
-             (nth-safe blocks idx)))))))
+       (let [index (.indexOf blocks block)]
+         ;; a block no longer in the page has no neighbour
+         (when (pos? index)
+           (nth-safe blocks (dec index)))))))
 
 #?(:cljs
    (defn get-next-block-non-collapsed
@@ -862,25 +861,29 @@
                        (skip-same-top-blocks blocks block)
                        blocks)
                       exclude-property?
-                      (remove (fn [node] (d/has-class? node "property-value-container"))))]
-         (when-let [index (.indexOf blocks block)]
-           (let [idx (inc index)]
-             (when (>= (count blocks) idx)
-               (nth-safe blocks idx))))))))
+                      (remove (fn [node] (d/has-class? node "property-value-container"))))
+             index (.indexOf blocks block)]
+         ;; a block no longer in the page has no neighbour (index -1 would
+         ;; give the page's first block)
+         (when-not (neg? index)
+           (nth-safe blocks (inc index)))))))
 
 #?(:cljs
    (defn get-next-block-non-collapsed-skip
      [block]
      (when-let [blocks (get-blocks-noncollapse)]
-       (when-let [index (.indexOf blocks block)]
-         (loop [idx (inc index)]
-           (when (>= (count blocks) idx)
-             (let [block (nth-safe blocks idx)
-                   nested? (->> (array-seq (gdom/getElementsByClass "selected"))
-                                (some (fn [dom] (.contains dom block))))]
-               (if nested?
-                 (recur (inc idx))
-                 block))))))))
+       (let [index (.indexOf blocks block)]
+         ;; a block no longer in the page has no neighbour (index -1 would
+         ;; give the page's first block)
+         (when-not (neg? index)
+           (loop [idx (inc index)]
+             (when (> (count blocks) idx)
+               (let [block (nth-safe blocks idx)
+                     nested? (->> (array-seq (gdom/getElementsByClass "selected"))
+                                  (some (fn [dom] (.contains dom block))))]
+                 (if nested?
+                   (recur (inc idx))
+                   block)))))))))
 
 (defn rand-str
   [n]
@@ -949,9 +952,6 @@
    (def safe-page-name-sanity-lc common-util/safe-page-name-sanity-lc))
 
 #?(:cljs
-   (def get-page-title common-util/get-page-title))
-
-#?(:cljs
    (defn add-style!
      [style]
      (when (some? style)
@@ -1010,18 +1010,6 @@
             ret# ~expr]
         {:result ret#
          :time (- (cljs.core/system-time) start#)})))
-
-;; TODO: profile and profileEnd
-
-(comment
-  (= (get-relative-path "journals/2020_11_18.org" "pages/grant_ideas.org")
-     "../pages/grant_ideas.org")
-
-  (= (get-relative-path "journals/2020_11_18.org" "journals/2020_11_19.org")
-     "./2020_11_19.org")
-
-  (= (get-relative-path "a/b/c/d/g.org" "a/b/c/e/f.org")
-     "../e/f.org"))
 
 (defn keyname [key] (str (namespace key) "/" (name key)))
 
@@ -1108,19 +1096,6 @@
        {:y (- (:height viewport-rect) (:bottom target-rect))
         :x (- (:width viewport-rect) (:right target-rect))})))
 
-(def regex-char-esc-smap
-  (let [esc-chars "{}[]()&^%$#!?*.+|\\"]
-    (zipmap esc-chars
-            (map #(str "\\" %) esc-chars))))
-
-(defn regex-escape
-  "Escape all regex meta chars in text."
-  [text]
-  (string/join (replace regex-char-esc-smap text)))
-
-(comment
-  (re-matches (re-pattern (regex-escape "$u^8(d)+w.*[dw]d?")) "$u^8(d)+w.*[dw]d?"))
-
 #?(:cljs
    (defn meta-key? [e]
      (if mac?
@@ -1206,7 +1181,9 @@
                          (.-nativeEvent e)
 
                          :else e))]
-       (.-isComposing native-event))))
+       (or (.-isComposing native-event)
+           (= (gobj/get native-event "keyCode") 229)
+           (= (gobj/get native-event "key") "Process")))))
 
 #?(:cljs
    (defn open-url
@@ -1338,15 +1315,19 @@
                          (js/console.error "Web clipboard failed" err)))))))))
 
 #?(:cljs
+   (defn copy-image-blob-to-clipboard
+     [blob]
+     (if (= (.-type blob) "image/png")
+       (write-blob-to-clipboard blob)
+       (image-blob->png blob write-blob-to-clipboard))))
+
+#?(:cljs
    (defn copy-image-to-clipboard
      [src]
      (-> (js/fetch src)
          (.then (fn [data]
                   (-> (.blob data)
-                      (.then (fn [blob]
-                               (if (= (.-type blob) "image/png")
-                                 (write-blob-to-clipboard blob)
-                                 (image-blob->png blob write-blob-to-clipboard))))
+                      (.then copy-image-blob-to-clipboard)
                       (.catch js/console.error)))))))
 
 (defn memoize-last
@@ -1366,7 +1347,7 @@
           ret)
         @last-mem))))
 
-;; from rum
+;; requestAnimationFrame fallback
 #?(:cljs
    (def schedule
      (or (and (exists? js/window)
@@ -1404,3 +1385,30 @@
    (defn rtc-test?
      []
      (string/includes? js/window.location.search "?rtc-test=true")))
+
+#?(:cljs
+   (defn rtc-test-without-virtualization?
+     []
+     (and (rtc-test?)
+          (not (string/includes? js/window.location.search "virtualized=true")))))
+
+#?(:cljs
+   (defn force-virtualization?
+     []
+     (string/includes? js/window.location.search "virtualized=true")))
+
+#?(:cljs
+   (defn sanitize-port-input
+     "Strips all non-digit characters from a port input string."
+     [value]
+     (some-> value
+             trim-safe
+             (string/replace #"\D" ""))))
+
+#?(:cljs
+   (defn normalize-port-input
+     "Normalizes a port input to a valid port number string (1–65535), or nil."
+     [value]
+     (let [digits (sanitize-port-input value)]
+       (when (seq digits)
+         (str (-> digits js/parseInt (max 1) (min 65535)))))))

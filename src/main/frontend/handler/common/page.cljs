@@ -2,23 +2,19 @@
   "Common fns for file and db based page handlers, including create!, delete!
   and favorite fns. This ns should be agnostic of file or db concerns but there
   is still some file-specific tech debt to remove from create!"
-  (:require [clojure.set :as set]
-            [clojure.string :as string]
-            [datascript.core :as d]
+  (:require [clojure.string :as string]
             [dommy.core :as dom]
-            [frontend.config :as config]
-            [frontend.db :as db]
-            [frontend.db.conn :as conn]
-            [frontend.fs :as fs]
+            [frontend.context.i18n :as i18n :refer [t]]
             [frontend.handler.config :as config-handler]
             [frontend.handler.db-based.editor :as db-editor-handler]
+            [frontend.handler.editor :as editor-handler]
             [frontend.handler.notification :as notification]
             [frontend.handler.route :as route-handler]
             [frontend.handler.ui :as ui-handler]
+            [frontend.handler.user :as user-handler]
             [frontend.modules.outliner.op :as outliner-op]
             [frontend.modules.outliner.ui :as ui-outliner-tx]
             [frontend.state :as state]
-            [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
             [logseq.common.util.page-ref :as page-ref]
             [logseq.db :as ldb]
@@ -37,11 +33,94 @@
                 (rest parts)))
      (string/join " #"))))
 
+(defn- find-page-add-button
+  [page-id]
+  (when page-id
+    (->> (dom/sel ".block-add-button")
+      (filter #(= (str page-id) (dom/attr % "parentblockid")))
+      first)))
+
+(defn edit-page!
+  [page]
+  (letfn [(edit! []
+            (if-let [block-add-button (find-page-add-button (:db/id page))]
+              (.click block-add-button)
+              (when (:block/uuid page)
+                (editor-handler/api-insert-new-block! "" {:page (:block/uuid page)
+                                                          :container-id :unknown-container}))))
+          (poll! [remaining-ms]
+            (if (find-page-add-button (:db/id page))
+              (edit!)
+              (if (pos? remaining-ms)
+                (js/setTimeout #(poll! (- remaining-ms 100)) 100)
+                (edit!))))]
+    (poll! 5000)))
+
+(defn- page-lookup-ref
+  [page-id-or-title]
+  (cond
+    (uuid? page-id-or-title)
+    [:block/uuid page-id-or-title]
+
+    (common-util/uuid-string? page-id-or-title)
+    [:block/uuid (uuid page-id-or-title)]
+
+    :else
+    [:block/name (common-util/page-name-sanity-lc page-id-or-title)]))
+
+(defn- <page-for-edit
+  [page-id-or-title]
+  (if (map? page-id-or-title)
+    (p/resolved page-id-or-title)
+    (when-let [repo (state/get-current-repo)]
+      (state/<invoke-db-worker :thread-api/pull
+                               repo
+                               [:db/id :block/uuid]
+                               (page-lookup-ref page-id-or-title)))))
+
+(def ^:private page-for-create-selector
+  '[:db/id :block/uuid :block/title :block/name :logseq.property/deleted-at
+    {:block/tags [:db/id :db/ident :block/uuid :block/title]}
+    :logseq.property/built-in?
+    {:block/parent ...}])
+
+(defn- reusable-for-create?
+  "Return whether `page` is a journal or an ordinary page at the top level,
+  including a direct child of the Library."
+  [page]
+  (let [tag-idents (set (keep :db/ident (:block/tags page)))
+        parent (:block/parent page)]
+    (or (contains? tag-idents :logseq.class/Journal)
+        (and (contains? tag-idents :logseq.class/Page)
+             (not (contains? tag-idents :logseq.class/Tag))
+             (not (contains? tag-idents :logseq.class/Property))
+             (or (nil? parent)
+                 (ldb/library? parent))))))
+
+(defn- <page-for-create
+  [page-id-or-title]
+  (when-let [repo (state/get-current-repo)]
+    (state/<invoke-db-worker :thread-api/pull
+                             repo
+                             page-for-create-selector
+                             (page-lookup-ref page-id-or-title))))
+
+(defn edit-page-when-present!
+  [page-id-or-title]
+  (letfn [(poll! [remaining-ms]
+            (p/let [page (<page-for-edit page-id-or-title)]
+              (if page
+                (edit-page! page)
+                (when (pos? remaining-ms)
+                  (js/setTimeout #(poll! (- remaining-ms 100)) 100)))))]
+    (poll! 5000)))
+
 (defn <create!
   ([title]
    (<create! title {}))
-  ([title {:keys [redirect? today-journal?]
-           :or   {redirect? true}
+  ([title {:keys [redirect? today-journal? class? edit?]
+           :or   {redirect? true
+                  edit? true}
            :as options}]
    (when (string? title)
      (p/let [title (if (string/includes? title " #") ; tagged page
@@ -56,73 +135,74 @@
                       title)]
        (cond
          (and has-tags? (nil? title'))
-         (notification/show! "Page name can't include \"#\"." :error)
+         (notification/show! (t :page.validation/name-no-hash) :error)
+
          (and has-tags?
-              (seq (set/intersection ldb/private-tags (set (map :db/ident (:block/tags parsed-result))))))
-         (notification/show! (str "New page can't set built-in tags: "
-                                  (string/join ", "
-                                               (keep #(when (ldb/private-tags (:db/ident %)) (pr-str (:block/title %)))
-                                                     (:block/tags parsed-result))))
+              (seq (filter ldb/private-create-page-tag? (:block/tags parsed-result))))
+         (notification/show! (i18n/interpolate-rich-text-node
+                              (t :page.validation/cant-set-built-in-tags)
+                              [(i18n/locale-join-rich-text-node
+                                (keep #(when (ldb/private-create-page-tag? %)
+                                         (pr-str (:block/title %)))
+                                      (:block/tags parsed-result)))])
                              :error)
+
          :else
          (when-not (string/blank? title')
-           (p/let [options' (cond-> (update options :tags concat (:block/tags parsed-result))
-                              (nil? (:split-namespace? options))
-                              (assoc :split-namespace? true))
-                   [_page-name page-uuid] (ui-outliner-tx/transact!
-                                           {:outliner-op :create-page}
-                                           (outliner-op/create-page! title' options'))
-                   page (db/get-page (or page-uuid title'))]
-             (when redirect?
-               (route-handler/redirect-to-page! page-uuid)
-               (when-not today-journal?
-                 (js/setTimeout
-                  (fn []
-                    (when-let [block-add-button (->> (dom/sel ".block-add-button")
-                                                     (filter #(= (str (:db/id page)) (dom/attr % "parentblockid")))
-                                                     first)]
-                      (.click block-add-button)))
-                  200)))
-             page)))))))
+           ;; With explicit tags, the worker finds an existing page by title and tags
+           (p/let [existing-page (when-not (or class? (seq (:tags options)))
+                                   (<page-for-create title'))]
+             (if (and existing-page
+                      (not (ldb/recycled? existing-page))
+                      (reusable-for-create? existing-page))
+               (do
+                 (when redirect?
+                   (route-handler/redirect-to-page! (:block/uuid existing-page))
+                 (when (and edit? (not today-journal?))
+                     (js/setTimeout #(edit-page! existing-page) 100)))
+                 existing-page)
+               (p/let [options' (cond-> (update options :tags concat (:block/tags parsed-result))
+                                  (nil? (:split-namespace? options))
+                                  (assoc :split-namespace? true))
+                       [_page-name page-uuid] (ui-outliner-tx/transact!
+                                               {:outliner-op :create-page}
+                                               (outliner-op/create-page! title' options'))
+                       page (<page-for-create (or page-uuid title'))]
+                 (when redirect?
+                   (route-handler/redirect-to-page! page-uuid)
+                   (when (and edit? (not today-journal?))
+                     (js/setTimeout #(some-> page edit-page!) 100)))
+                 page)))))))))
 
 ;; favorite fns
 ;; ============
-(defn- find-block-in-favorites-page
-  [page-block-uuid]
-  (let [db (conn/get-db)]
-    (when-let [page (db/get-page common-config/favorites-page-name)]
-      (let [blocks (ldb/get-page-blocks db (:db/id page))]
-        (when-let [page-block-entity (d/entity db [:block/uuid page-block-uuid])]
-          (some (fn [block]
-                  (when (= (:db/id (:block/link block)) (:db/id page-block-entity))
-                    block))
-                blocks))))))
-
-(defn db-favorited?
+(defn <db-favorited?
   [page-block-uuid]
   {:pre [(uuid? page-block-uuid)]}
-  (some? (find-block-in-favorites-page page-block-uuid)))
+  (when-let [repo (state/get-current-repo)]
+    (state/<invoke-db-worker :thread-api/favorited-page?
+                             repo
+                             page-block-uuid)))
 
 (defn <db-favorite-page!
   [page-block-uuid]
   {:pre [(uuid? page-block-uuid)]}
-  (when (d/entity (conn/get-db) [:block/uuid page-block-uuid])
-    (p/do!
-     (ui-outliner-tx/transact!
-      {:outliner-op :insert-blocks}
-      (outliner-op/insert-blocks! [(ldb/build-favorite-tx page-block-uuid)]
-                                  (db/get-page common-config/favorites-page-name)
-                                  {})))))
+  (when-let [repo (state/get-current-repo)]
+    (state/<invoke-db-worker :thread-api/set-page-favorite repo page-block-uuid true)))
 
 (defn <db-unfavorite-page!
   [page-block-uuid]
   {:pre [(uuid? page-block-uuid)]}
-  (when-let [block (find-block-in-favorites-page page-block-uuid)]
-    (ui-outliner-tx/transact!
-     {:outliner-op :delete-blocks}
-     (outliner-op/delete-blocks! [block] {}))))
+  (when-let [repo (state/get-current-repo)]
+    (state/<invoke-db-worker :thread-api/set-page-favorite repo page-block-uuid false)))
 
 ;; favorites fns end ================
+
+(defn- delete-page-opts
+  []
+  (if-let [user-uuid (user-handler/user-uuid)]
+    {:deleted-by-uuid (uuid user-uuid)}
+    {}))
 
 (defn <delete!
   "Deletes a page. If delete is successful calls ok-handler. Otherwise calls error-handler
@@ -131,65 +211,55 @@
   [page-uuid-or-name ok-handler & {:keys [error-handler]}]
   (when page-uuid-or-name
     (assert (or (uuid? page-uuid-or-name) (string? page-uuid-or-name)))
-    (when-let [page-uuid (or (and (uuid? page-uuid-or-name) page-uuid-or-name)
-                             (:block/uuid (db/get-page page-uuid-or-name)))]
-      (when @state/*db-worker
-        (let [page (db/entity [:block/uuid page-uuid])
-              default-home (state/get-default-home)
-              home-page? (= (:block/title page) (:page default-home))]
-          (p/do!
-           (when home-page?
-             (p/do!
-              (config-handler/set-config! :default-home (dissoc default-home :page))
-              (config-handler/set-config! :feature/enable-journals? true)
-              (notification/show! "Journals enabled" :success)))
-           (-> (p/let [res (ui-outliner-tx/transact!
-                            {:outliner-op :delete-page}
-                            (outliner-op/delete-page! page-uuid))]
-                 (if res
-                   (when ok-handler (ok-handler))
-                   (when error-handler (error-handler))))
-               (p/catch (fn [error]
-                          (js/console.error error))))))))))
+    (when @state/*db-worker
+      (when-let [repo (state/get-current-repo)]
+        (p/let [page (state/<invoke-db-worker
+                      :thread-api/pull
+                      repo
+                      [:block/uuid :block/title]
+                      (page-lookup-ref page-uuid-or-name))]
+          (when-let [page-uuid (:block/uuid page)]
+            (let [default-home (state/get-default-home)
+                  home-page? (= (:block/title page) (:page default-home))]
+              (p/do!
+               (when home-page?
+                 (p/do!
+                  (config-handler/set-config! :default-home (dissoc default-home :page))
+                  (notification/show! (t :settings.features/home-default-page-update-success) :success)))
+               (-> (p/let [res (state/<invoke-db-worker
+                                 :thread-api/apply-outliner-ops
+                                 repo
+                                 [[:delete-page [page-uuid (delete-page-opts)]]]
+                                 nil)]
+                     (if res
+                       (when ok-handler (ok-handler))
+                       (when error-handler (error-handler))))
+                   (p/catch (fn [error]
+                              (js/console.error error))))))))))))
 
 ;; other fns
 ;; =========
 
 (defn after-page-deleted!
-  [repo page-name file-path tx-meta]
-  (let [repo-dir (config/get-repo-dir repo)]
-    ;; TODO: move favorite && unfavorite to worker too
-    (when-let [page-block-uuid (:block/uuid (db/get-page page-name))]
-      (<db-unfavorite-page! page-block-uuid))
-
-    (when (and (not= :rename-page (:real-outliner-op tx-meta))
-               (= (some-> (state/get-current-page) common-util/page-name-sanity-lc)
-                  (common-util/page-name-sanity-lc page-name)))
-      (route-handler/redirect-to-home!))
-
-    ;; TODO: why need this?
-    (ui-handler/re-render-root!)
-
-    (when file-path
-      (-> (p/let [exists? (fs/file-exists? repo-dir file-path)]
-            (when exists? (fs/unlink! repo (config/get-repo-fpath repo file-path) nil)))
-          (p/catch (fn [error] (js/console.error error)))))))
+  [page-name]
+  (when-let [repo (state/get-current-repo)]
+    (p/let [page (state/<invoke-db-worker :thread-api/pull repo [:block/uuid] (page-lookup-ref page-name))]
+      (when-let [page-block-uuid (:block/uuid page)]
+        (<db-unfavorite-page! page-block-uuid)))))
 
 (defn after-page-renamed!
   [repo {:keys [page-id old-name new-name]}]
   (let [old-page-name       (common-util/page-name-sanity-lc old-name)
         redirect? (= (some-> (state/get-current-page) common-util/page-name-sanity-lc)
-                     (common-util/page-name-sanity-lc old-page-name))
-        page (db/entity repo page-id)]
-
-    ;; Redirect to the newly renamed page
-    (when (and redirect? (not (db/whiteboard-page? page)))
-      (route-handler/redirect! {:to          :page
-                                :push        false
-                                :path-params {:name (str (:block/uuid page))}}))
-
-    (let [home (get (state/get-config) :default-home {})]
-      (when (= old-page-name (common-util/page-name-sanity-lc (get home :page "")))
-        (config-handler/set-config! :default-home (assoc home :page new-name))))
-
-    (ui-handler/re-render-root!)))
+                     (common-util/page-name-sanity-lc old-page-name))]
+    (p/do!
+     (when redirect?
+       (p/let [page (state/<invoke-db-worker :thread-api/pull repo [:block/uuid] page-id)]
+         (when-let [page-uuid (:block/uuid page)]
+           (route-handler/redirect! {:to          :page
+                                     :push        false
+                                     :path-params {:name (str page-uuid)}}))))
+     (let [home (get (state/get-config) :default-home {})]
+       (when (= old-page-name (common-util/page-name-sanity-lc (get home :page "")))
+         (config-handler/set-config! :default-home (assoc home :page new-name))))
+     (ui-handler/re-render-root!))))

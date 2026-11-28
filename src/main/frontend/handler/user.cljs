@@ -7,16 +7,20 @@
             [cljs.core.async :as async :refer [<! go timeout]]
             [clojure.set :as set]
             [clojure.string :as string]
-            [frontend.common.missionary :as c.m]
+            [electron.ipc :as ipc]
+            [frontend.common.thread-api :refer [def-thread-api]]
             [frontend.config :as config]
+            [frontend.context.i18n :refer [t]]
             [frontend.debug :as debug]
-            [frontend.flows :as flows]
             [frontend.handler.notification :as notification]
             [frontend.state :as state]
+            [frontend.util :as util]
+            [logseq.common.path :as path]
             [goog.crypt :as crypt]
             [goog.crypt.Hmac]
             [goog.crypt.Sha256]
-            [missionary.core :as m]))
+            [goog.crypt.base64 :as base64]
+            [promesa.core :as p]))
 
 ;;; userinfo, token, login/logout, ...
 
@@ -31,10 +35,17 @@
   (some-> jwt
           (string/split ".")
           second
-          (#(.decodeString ^js crypt/base64 % true))
+          (#(base64/decodeString % true))
           js/JSON.parse
           (js->clj :keywordize-keys true)
           (update :cognito:username decode-username)))
+
+(defn- parse-jwt-safe
+  [jwt]
+  (try
+    (parse-jwt jwt)
+    (catch :default _
+      nil)))
 
 (defn- expired? [parsed-jwt]
   (some->
@@ -89,6 +100,30 @@
    (js/localStorage.setItem "access-token" access-token)
    (js/localStorage.setItem "refresh-token" refresh-token)))
 
+(defn- auth-file-path
+  []
+  (when-let [home-dir (state/get-state [:system/info :home-dir])]
+    (path/path-join home-dir "logseq" "auth.json")))
+
+(defn- auth-file-payload
+  []
+  {:id-token (state/get-auth-id-token)
+   :access-token (state/get-state :auth/access-token)
+   :refresh-token (state/get-auth-refresh-token)
+   :updated-at (.now js/Date)})
+
+(defn- persist-auth-file!
+  []
+  (when (util/electron?)
+    (when-let [auth-path (auth-file-path)]
+      (-> (ipc/ipc "writeFile"
+                   nil
+                   auth-path
+                   (js/JSON.stringify (clj->js (auth-file-payload)) nil 2))
+          (p/catch (fn [error]
+                     (js/console.warn :persist-auth-file-failed error)
+                     nil))))))
+
 (defn- clear-cognito-tokens!
   "Clear tokens for cognito's localstorage, prefix is 'CognitoIdentityServiceProvider'"
   []
@@ -108,7 +143,8 @@
       (let [refresh-token (js/localStorage.getItem refresh-token-key)]
         (when (and refresh-token (not= refresh-token "undefined"))
           (state/set-auth-refresh-token refresh-token)
-          (js/localStorage.setItem "refresh-token" refresh-token))))))
+          (js/localStorage.setItem "refresh-token" refresh-token)
+          (persist-auth-file!))))))
 
 (defn- clear-tokens
   ([]
@@ -116,7 +152,8 @@
    (state/set-auth-access-token nil)
    (state/set-auth-refresh-token nil)
    (set-token-to-localstorage! "" "" "")
-   (clear-cognito-tokens!))
+   (clear-cognito-tokens!)
+   (persist-auth-file!))
   ([except-refresh-token?]
    (state/set-auth-id-token nil)
    (state/set-auth-access-token nil)
@@ -124,22 +161,25 @@
      (state/set-auth-refresh-token nil))
    (if except-refresh-token?
      (set-token-to-localstorage! "" "")
-     (set-token-to-localstorage! "" "" ""))))
+     (set-token-to-localstorage! "" "" ""))
+   (persist-auth-file!)))
 
 (defn- set-tokens!
   ([id-token access-token]
-   (state/set-auth-id-token id-token)
-   (state/set-auth-access-token access-token)
-   (set-token-to-localstorage! id-token access-token)
-   (some->> (parse-jwt (state/get-auth-id-token))
-            (reset! flows/*current-login-user)))
+   (let [user (parse-jwt id-token)]
+     (state/set-auth-id-token id-token (:sub user))
+     (state/set-auth-access-token access-token)
+     (set-token-to-localstorage! id-token access-token)
+     (persist-auth-file!)
+     (state/set-state! :auth/current-login-user user)))
   ([id-token access-token refresh-token]
-   (state/set-auth-id-token id-token)
-   (state/set-auth-access-token access-token)
-   (state/set-auth-refresh-token refresh-token)
-   (set-token-to-localstorage! id-token access-token refresh-token)
-   (some->> (parse-jwt (state/get-auth-id-token))
-            (reset! flows/*current-login-user))))
+   (let [user (parse-jwt id-token)]
+     (state/set-auth-id-token id-token (:sub user))
+     (state/set-auth-access-token access-token)
+     (state/set-auth-refresh-token refresh-token)
+     (set-token-to-localstorage! id-token access-token refresh-token)
+     (persist-auth-file!)
+     (state/set-state! :auth/current-login-user user))))
 
 (defn- <refresh-tokens
   "return refreshed id-token, access-token"
@@ -154,8 +194,13 @@
   []
   (go
     (when-let [refresh-token (state/get-auth-refresh-token)]
-      (let [resp (<! (<refresh-tokens refresh-token))]
+      (let [session (state/get-state :auth/graph-session)
+            resp (<! (<refresh-tokens refresh-token))]
         (cond
+          (or (not= refresh-token (state/get-auth-refresh-token))
+              (not= session (state/get-state :auth/graph-session)))
+          nil
+
           (and (<= 400 (:status resp))
                (> 500 (:status resp)))
           ;; invalid refresh-token
@@ -180,7 +225,7 @@
             nil)                           ; do nothing
 
           (not (http/unexceptional-status? (:status resp)))
-          (notification/show! "exceptional status when refresh-token" :warning true)
+          (notification/show! (t :account/refresh-token-warning) :warning true)
 
           :else                         ; ok
           (when (and (:id_token (:body resp)) (:access_token (:body resp)))
@@ -190,12 +235,37 @@
   "Refresh id-token&access-token, pull latest repos, returns nil when tokens are not available."
   []
   (println "restore-tokens-from-localstorage")
-  (let [refresh-token (js/localStorage.getItem "refresh-token")]
-    (when refresh-token
+  (let [refresh-token (js/localStorage.getItem "refresh-token")
+        id-token (js/localStorage.getItem "id-token")
+        access-token (js/localStorage.getItem "access-token")
+        refresh-token-present?
+        (and (string? refresh-token) (not (string/blank? refresh-token)))
+        _ (when refresh-token-present?
+            (state/set-auth-refresh-token refresh-token))
+        restored-from-cache?
+        (boolean
+         (when (and refresh-token-present?
+                    (string? id-token) (not (string/blank? id-token))
+                    (string? access-token) (not (string/blank? access-token)))
+           (when-let [parsed (parse-jwt-safe id-token)]
+             (when-not (expired? parsed)
+               (set-tokens! id-token access-token refresh-token)
+               true))))
+        should-refresh?
+        (and refresh-token-present?
+             (or (not restored-from-cache?)
+                 (some-> (state/get-auth-id-token)
+                         parse-jwt-safe
+                         almost-expired?)))]
+    (when restored-from-cache?
+      ;; Publish login event immediately so sync can start without waiting token refresh request.
+      (state/pub-event! [:user/fetch-info-and-graphs]))
+    (when should-refresh?
       (go
         (<! (<refresh-id-token&access-token))
-        ;; refresh remote graph list by pub login event
-        (when (user-uuid) (state/pub-event! [:user/fetch-info-and-graphs]))))))
+        ;; If tokens were not restored from cache, this is the first chance to continue login flow.
+        (when (and (not restored-from-cache?) (user-uuid))
+          (state/pub-event! [:user/fetch-info-and-graphs]))))))
 
 (defn login-callback
   [session]
@@ -206,13 +276,21 @@
   (auto-fill-refresh-token-from-cognito!)
   (state/pub-event! [:user/fetch-info-and-graphs]))
 
+(defn- clear-e2ee-password!
+  []
+  (when @state/*db-worker
+    (-> (state/<invoke-db-worker :thread-api/clear-e2ee-password)
+        (p/catch (fn [error]
+                   (js/console.warn :clear-e2ee-password-failed error)
+                   nil)))))
+
 (defn ^:export login-with-username-password-e2e
   [username' password client-id client-secret]
   (let [text-encoder (new js/TextEncoder)
         key          (.encode text-encoder client-secret)
         hasher       (new crypt/Sha256)
         hmacer       (new crypt/Hmac hasher key)
-        secret-hash  (.encodeByteArray ^js crypt/base64 (.getHmac hmacer (str username' client-id)))
+        secret-hash  (base64/encodeByteArray (.getHmac hmacer (str username' client-id)))
         payload      {"AuthParameters" {"USERNAME"    username',
                                         "PASSWORD"    password,
                                         "SECRET_HASH" secret-hash}
@@ -233,10 +311,12 @@
           {:id-token id-token :access-token access-token :refresh-token refresh-token})))))
 
 (defn logout []
+  (clear-e2ee-password!)
   (clear-tokens)
+  (.clear js/localStorage)
   (state/clear-user-info!)
   (state/pub-event! [:user/logout])
-  (reset! flows/*current-login-user :logout))
+  (state/set-state! :auth/current-login-user :logout))
 
 (defn upgrade []
   (let [base-upgrade-url "https://logseqdemo.lemonsqueezy.com/checkout/buy/13e194b5-c927-41a8-af58-ed1a36d6000d"
@@ -260,22 +340,41 @@
                   (-> (state/get-auth-id-token) parse-jwt expired?))
           (ex-info "empty or expired token and refresh failed" {:anom :expired-token}))))))
 
-(def task--ensure-id&access-token
-  (m/sp
-    (let [id-token (state/get-auth-id-token)]
-      (when (or (nil? id-token)
-                (-> id-token parse-jwt almost-expired-or-expired?))
+(defn <ensure-id&access-token!
+  []
+  (let [id-token (state/get-auth-id-token)]
+    (if (or (nil? id-token)
+            (-> id-token parse-jwt almost-expired-or-expired?))
+      (p/let [_ (<refresh-id-token&access-token)]
         (prn (str "refresh tokens... " (tc/to-string (t/now))))
-        (c.m/<? (<refresh-id-token&access-token))
         (when (or (nil? (state/get-auth-id-token))
                   (-> (state/get-auth-id-token) parse-jwt expired?))
-          (throw (ex-info "empty or expired token and refresh failed" {:type :expired-token})))))))
+          (throw (ex-info "empty or expired token and refresh failed" {:type :expired-token}))))
+      (p/resolved nil))))
+
+(def-thread-api :thread-api/ensure-id&access-token
+  []
+  (p/let [_ (<ensure-id&access-token!)]
+    {:id-token (state/get-auth-id-token)}))
 
 ;;; user groups
 
 (defn rtc-group?
   []
-  (boolean (seq (set/intersection (state/user-groups) #{"team" "rtc_2025_07_10"}))))
+  (boolean (or
+            config/dev?
+            (some? (config/get-custom-sync-server-url))
+            (seq (set/intersection (state/user-groups) #{"team" "rtc_2025_07_10"})))))
+
+(defn can-list-remote-graphs?
+  "True when a logged-in user can fetch and display remote/synced graphs.
+
+  Official/default sync is available without saving Sync Server URL. Distinct
+  from `rtc-group?`, which still gates upload/RTC feature UI."
+  []
+  (boolean (and (logged-in?)
+                (or (config/get-custom-sync-server-url)
+                    config/default-db-sync-http-base))))
 
 (defn alpha-user?
   []
@@ -293,7 +392,7 @@
 
 (defn get-user-type
   [repo]
-  (-> (some #(when (= repo (:url %)) %) (:rtc/graphs @state/state))
+  (-> (some #(when (= repo (:url %)) %) (:rtc/graphs (state/get-state)))
       :graph<->user-user-type))
 
 (defn manager?
@@ -305,20 +404,18 @@
     [repo]
     (= (get-user-type repo) "member"))
 
-(defn new-task--upload-user-avatar
+(defn <upload-user-avatar
   [avatar-str]
-  (m/sp
-    (when-let [token (state/get-auth-id-token)]
-      (let [{:keys [status body] :as resp}
-            (c.m/<?
-             (http/post
-              (str "https://" config/API-DOMAIN "/logseq/get_presigned_user_avatar_put_url")
-              {:oauth-token token
-               :with-credentials? false}))]
-        (when-not (http/unexceptional-status? status)
-          (throw (ex-info "failed to get presigned url" {:resp resp})))
-        (let [presigned-url (:presigned-url body)
-              {:keys [status]} (c.m/<? (http/put presigned-url {:body avatar-str :with-credentials? false}))]
+  (when-let [token (state/get-auth-id-token)]
+    (p/let [{:keys [status body] :as resp}
+            (http/post
+             (str "https://" config/API-DOMAIN "/logseq/get_presigned_user_avatar_put_url")
+             {:oauth-token token
+              :with-credentials? false})]
+      (when-not (http/unexceptional-status? status)
+        (throw (ex-info "failed to get presigned url" {:resp resp})))
+      (let [presigned-url (:presigned-url body)]
+        (p/let [{:keys [status]} (http/put presigned-url {:body avatar-str :with-credentials? false})]
           (when-not (http/unexceptional-status? status)
             (throw (ex-info "failed to upload avatar" {:resp resp}))))))))
 

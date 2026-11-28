@@ -5,7 +5,9 @@
             [frontend.state :as state]
             [frontend.util :as util]
             [goog.crypt.Md5]
+            [logseq.common.cognito-config :as cognito-config]
             [logseq.common.config :as common-config]
+            [logseq.common.graph-dir :as common-graph-dir]
             [logseq.common.path :as path]
             [logseq.db.sqlite.util :as sqlite-util]
             [shadow.resource :as rc]))
@@ -16,44 +18,123 @@
 
 (defonce publishing? common-config/PUBLISHING)
 
-(goog-define REVISION "unknown")
-(defonce revision REVISION)
-
-(goog-define ENABLE-FILE-SYNC-PRODUCTION false)
-
 ;; this is a feature flag to enable the account tab
 ;; when it launches (when pro plan launches) it should be removed
 (def ENABLE-SETTINGS-ACCOUNT-TAB false)
 
-;; (def PUBLISH-API-BASE "http://localhost:8787")
+(def COGNITO-CLIENT-ID cognito-config/COGNITO-CLIENT-ID)
+(def OAUTH-DOMAIN cognito-config/OAUTH-DOMAIN)
 
-(if ENABLE-FILE-SYNC-PRODUCTION
-  (do (def LOGIN-URL
-        "https://logseq-prod.auth.us-east-1.amazoncognito.com/login?client_id=3c7np6bjtb4r1k1bi9i049ops5&response_type=code&scope=email+openid+phone&redirect_uri=logseq%3A%2F%2Fauth-callback")
-      (def API-DOMAIN "api.logseq.com")
-      (def COGNITO-IDP "https://cognito-idp.us-east-1.amazonaws.com/")
-      (def COGNITO-CLIENT-ID "69cs1lgme7p8kbgld8n5kseii6")
-      (def REGION "us-east-1")
-      (def USER-POOL-ID "us-east-1_dtagLnju8")
-      (def IDENTITY-POOL-ID "us-east-1:d6d3b034-1631-402b-b838-b44513e93ee0")
-      (def OAUTH-DOMAIN "logseq-prod.auth.us-east-1.amazoncognito.com")
-      (def PUBLISH-API-BASE "https://logseq.io"))
+(def API-DOMAIN "api.logseq.com")
+(def COGNITO-IDP "https://cognito-idp.us-east-1.amazonaws.com/")
+(def REGION "us-east-1")
+(def USER-POOL-ID "us-east-1_dtagLnju8")
+(def IDENTITY-POOL-ID "us-east-1:d6d3b034-1631-402b-b838-b44513e93ee0")
+(def default-publish-api-base "https://logseq.io")
 
-  (do (def LOGIN-URL
-        "https://logseq-test2.auth.us-east-2.amazoncognito.com/login?client_id=3ji1a0059hspovjq5fhed3uil8&response_type=code&scope=email+openid+phone&redirect_uri=logseq%3A%2F%2Fauth-callback")
-      (def API-DOMAIN "api-dev.logseq.com")
-      (def COGNITO-IDP "https://cognito-idp.us-east-2.amazonaws.com/")
-      (def COGNITO-CLIENT-ID "1qi1uijg8b6ra70nejvbptis0q")
-      (def REGION "us-east-2")
-      (def USER-POOL-ID "us-east-2_kAqZcxIeM")
-      (def IDENTITY-POOL-ID "us-east-2:cc7d2ad3-84d0-4faf-98fe-628f6b52c0a5")
-      (def OAUTH-DOMAIN "logseq-test2.auth.us-east-2.amazoncognito.com")
-      (def PUBLISH-API-BASE "https://logseq-publish-staging.logseq.workers.dev")))
+;; Enable for local development
+;; (def default-publish-api-base "http://localhost:8787")
 
-(goog-define ENABLE-RTC-SYNC-PRODUCTION false)
-(if ENABLE-RTC-SYNC-PRODUCTION
-  (def RTC-WS-URL "wss://ws.logseq.com/rtc-sync?token=%s")
-  (def RTC-WS-URL "wss://ws-dev.logseq.com/rtc-sync?token=%s"))
+(goog-define ENABLE-DB-SYNC-LOCAL false)
+(defonce db-sync-local? ENABLE-DB-SYNC-LOCAL)
+
+(defonce default-db-sync-ws-url
+  (if db-sync-local?
+    "ws://127.0.0.1:8787/sync/%s"
+    "wss://api.logseq.io/sync/%s"))
+
+(defonce default-db-sync-http-base
+  (if db-sync-local?
+    "http://127.0.0.1:8787"
+    "https://api.logseq.io"))
+
+(defn get-custom-sync-server-url
+  "Read the user-configured custom sync server URL from localStorage.
+   Returns nil when not set or empty."
+  []
+  (when-not util/node-test?
+    (let [v (.getItem js/localStorage "sync-server-url")]
+      (when (and (string? v) (not (string/blank? v)))
+        v))))
+
+(defn set-custom-sync-server-url!
+  "Persist the custom sync server URL to localStorage. Pass nil or empty string to clear."
+  [url]
+  (when-not util/node-test?
+    (if (or (nil? url) (string/blank? url))
+      (.removeItem js/localStorage "sync-server-url")
+      (.setItem js/localStorage "sync-server-url" (string/trim url)))))
+
+(defn valid-sync-server-url?
+  "Return true when `url` looks like a valid HTTP(S) base URL."
+  [url]
+  (and (string? url)
+       (re-find #"^https?://" url)))
+
+(defn custom-url->ws-url
+  "Derive a WebSocket sync URL from a custom HTTP base URL. Pure function."
+  [custom-url]
+  (let [scheme (if (string/starts-with? custom-url "https") "wss" "ws")
+        base (-> custom-url
+                 (string/replace #"^https?://" "")
+                 (string/replace #"/+$" ""))]
+    (str scheme "://" base "/sync/%s")))
+
+(defn custom-url->http-base
+  "Normalize a custom HTTP base URL by stripping trailing slashes. Pure function."
+  [custom-url]
+  (string/replace custom-url #"/+$" ""))
+
+(defn db-sync-ws-url
+  "Return the WebSocket sync URL. Uses custom server when configured, otherwise the default."
+  []
+  (if-let [custom (get-custom-sync-server-url)]
+    (custom-url->ws-url custom)
+    default-db-sync-ws-url))
+
+(defn db-sync-http-base
+  "Return the HTTP base URL for sync. Uses custom server when configured, otherwise the default."
+  []
+  (if-let [custom (get-custom-sync-server-url)]
+    (custom-url->http-base custom)
+    default-db-sync-http-base))
+
+(defn get-custom-publish-server-url
+  "Read the user-configured custom publish server URL from localStorage.
+   Returns nil when not set or empty."
+  []
+  (when-not util/node-test?
+    (let [v (.getItem js/localStorage "publish-server-url")]
+      (when (and (string? v) (not (string/blank? v)))
+        v))))
+
+(defn set-custom-publish-server-url!
+  "Persist the custom publish server URL to localStorage. Pass nil or empty string to clear."
+  [url]
+  (when-not util/node-test?
+    (if (or (nil? url) (string/blank? url))
+      (.removeItem js/localStorage "publish-server-url")
+      (.setItem js/localStorage "publish-server-url" (string/trim url)))))
+
+(defn valid-publish-server-url?
+  "Return true when `url` looks like a valid HTTP(S) base URL."
+  [url]
+  (and (string? url)
+       (re-find #"^https?://" url)))
+
+(defn custom-url->publish-api-base
+  "Normalize a custom publish base URL by stripping trailing slashes. Pure function."
+  [custom-url]
+  (string/replace custom-url #"/+$" ""))
+
+(defn publish-api-base
+  "Return the base URL for the single-page publish service. Uses the user-configured
+   URL from localStorage when set, otherwise the default url above. Read on each call so URL changes take effect without a restart."
+  []
+  (if-let [custom (get-custom-publish-server-url)]
+    (custom-url->publish-api-base custom)
+    default-publish-api-base))
+
 ;; Feature flags
 ;; =============
 
@@ -94,7 +175,7 @@
   #{:doc :docx :xls :xlsx :ppt :pptx :one :pdf :epub})
 
 (def image-formats
-  #{:png :jpg :jpeg :bmp :gif :webp :svg :heic})
+  #{:png :jpg :jpeg :bmp :gif :webp :svg :heic :avif :cr2 :jxl})
 
 (def audio-formats
   #{:mp3 :ogg :mpeg :wav :m4a :flac :wma :aac})
@@ -103,47 +184,6 @@
   #{:mp4 :webm :mov :flv :avi :mkv})
 
 (def media-formats (set/union (common-config/img-formats) audio-formats video-formats))
-
-(defn extname-of-supported?
-  ([input] (extname-of-supported?
-            input
-            [image-formats doc-formats audio-formats
-             video-formats markup-formats
-             (common-config/text-formats)]))
-  ([input formats]
-   (when-let [input (some->
-                     (cond-> input
-                       (and (string? input)
-                            (not (string/blank? input)))
-                       (string/replace-first "." ""))
-                     (util/safe-lower-case)
-                     (keyword))]
-     (boolean
-      (some
-       (fn [s]
-         (contains? s input))
-       formats)))))
-
-(defn ext-of-video?
-  ([s] (ext-of-video? s true))
-  ([s html5?]
-   (when-let [s (and (string? s) (util/get-file-ext s))]
-     (let [video-formats' (cond-> video-formats
-                            html5? (disj :mkv))]
-       (extname-of-supported? s [video-formats'])))))
-
-(defn ext-of-audio?
-  ([s] (ext-of-audio? s true))
-  ([s html5?]
-   (when-let [s (and (string? s) (util/get-file-ext s))]
-     (let [audio-formats' (cond-> audio-formats
-                            html5? (disj :wma :ogg))]
-       (extname-of-supported? s [audio-formats'])))))
-
-(defn ext-of-image?
-  [s]
-  (when-let [s (and (string? s) (util/get-file-ext s))]
-    (extname-of-supported? s [image-formats])))
 
 (def mobile?
   "Triggering condition: Mobile phones
@@ -155,18 +195,10 @@
   (when-not util/node-test?
     (util/safe-re-find #"Mobi" js/navigator.userAgent)))
 
-;; TODO: protocol design for future formats support
-
-(defn get-block-pattern
-  [format]
-  (common-config/get-block-pattern (or format (state/get-preferred-format))))
-
 (defn get-hr
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "-----"
       :markdown
       "---"
       "")))
@@ -175,8 +207,6 @@
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "*"
       :markdown
       "**"
       "")))
@@ -185,8 +215,6 @@
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "/"
       :markdown
       "*"
       "")))
@@ -194,8 +222,6 @@
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "_"
       :markdown ;; no underline for markdown
       ""
       "")))
@@ -203,8 +229,6 @@
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "+"
       :markdown
       "~~"
       "")))
@@ -212,8 +236,6 @@
 (defn get-highlight
   [format]
   (case format
-    :org
-    "^^"
     :markdown
     "=="
     ""))
@@ -222,8 +244,6 @@
   [format]
   (let [format (or format (keyword (state/get-preferred-format)))]
     (case format
-      :org
-      "~"
       :markdown
       "`"
       "")))
@@ -231,28 +251,19 @@
 (defn get-empty-link-and-forward-pos
   [format]
   (case format
-    :org
-    ["[[][]]" 2]
     :markdown
     ["[]()" 1]
     ["" 0]))
 
 (defn link-format
-  [format label link]
+  [label link]
   (if (not-empty label)
-    (case format
-      :org
-      (util/format "[[%s][%s]]" link label)
-      :markdown
-      (util/format "[%s](%s)" label link))
+    (util/format "[%s](%s)" label link)
     link))
 
 (defn with-default-link
   [format link]
   (case format
-    :org
-    [(util/format "[[%s][]]" link)
-     (+ 4 (count link))]
     :markdown
     [(util/format "[](%s)" link)
      1]
@@ -261,9 +272,6 @@
 (defn with-label-link
   [format label link]
   (case format
-    :org
-    [(util/format "[[%s][%s]]" link label)
-     (+ 4 (count link) (count label))]
     :markdown
     [(util/format "[%s](%s)" label link)
      (+ 4 (count link) (count label))]
@@ -272,24 +280,10 @@
 (defn with-default-label
   [format label]
   (case format
-    :org
-    [(util/format "[[][%s]]" label)
-     2]
     :markdown
     [(util/format "[%s]()" label)
      (+ 3 (count label))]
     ["" 0]))
-
-(defonce default-journals-directory "journals")
-(defonce default-pages-directory "pages")
-
-(defn get-pages-directory
-  []
-  (or (state/get-pages-directory) default-pages-directory))
-
-(defn get-journals-directory
-  []
-  (or (state/get-journals-directory) default-journals-directory))
 
 (defonce demo-repo "Demo")
 
@@ -315,7 +309,7 @@
 
 (defn db-graph-name
   [repo-with-prefix]
-  (string/replace-first repo-with-prefix db-version-prefix ""))
+  (common-config/strip-leading-db-version-prefix repo-with-prefix))
 
 (defn db-based-graph?
   ([]
@@ -329,12 +323,23 @@
   [s]
   (str "/" (string/replace s #"^[./]*" "")))
 
+(defn- local-graphs-dir
+  "Resolved DB graphs directory from Electron main (`:system/info :graphs-dir`).
+  Falls back to `~/logseq/graphs` when the renderer has not received system info."
+  []
+  (or (get-in (state/get-state) [:system/info :graphs-dir])
+      (path/path-join (get-in (state/get-state) [:system/info :home-dir])
+                      "logseq"
+                      "graphs")))
+
 (defn get-local-dir
   [repo]
-  (path/path-join (get-in @state/state [:system/info :home-dir])
-                  "logseq"
-                  "graphs"
-                  (string/replace repo db-version-prefix "")))
+  (path/path-join (local-graphs-dir)
+                  (common-graph-dir/repo->encoded-graph-dir-name repo)))
+
+(defn get-electron-backup-dir
+  [repo]
+  (path/path-join (get-local-dir repo) "backup"))
 
 (defn get-repo-dir
   [repo-url]
@@ -342,11 +347,7 @@
     (if (util/electron?)
       (get-local-dir repo-url)
       (str "memory:///"
-           (string/replace-first repo-url db-version-prefix "")))))
-
-(defn get-repo-fpath
-  [repo-url path]
-  (path/path-join (get-repo-dir repo-url) path))
+           (db-graph-name repo-url)))))
 
 (defn get-repo-config-path
   []
@@ -362,21 +363,22 @@
        (path/path-join repo-dir app-name custom-css-file)))))
 
 (defn get-export-css-path
+  "Absolute disk path for Electron local HTML export.
+  Kept on disk (not in the DB) because publishing reads repo-dir/logseq/export.css."
   ([]
    (get-export-css-path (state/get-current-repo)))
   ([repo]
    (when-let [repo-dir (get-repo-dir repo)]
-     (path/path-join repo-dir app-name  export-css-file))))
-
-(defn get-current-repo-assets-root
-  []
-  (when-let [repo-dir (get-repo-dir (state/get-current-repo))]
-    (path/path-join repo-dir "assets")))
+     (path/path-join repo-dir app-name export-css-file))))
 
 (defn get-repo-assets-root
   [repo]
   (when-let [repo-dir (get-repo-dir repo)]
     (path/path-join repo-dir "assets")))
+
+(defn get-current-repo-assets-root
+  []
+  (get-repo-assets-root (state/get-current-repo)))
 
 (defn get-custom-js-path
   ([]

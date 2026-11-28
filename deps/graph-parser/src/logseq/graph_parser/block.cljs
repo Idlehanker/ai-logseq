@@ -5,7 +5,6 @@
             [clojure.string :as string]
             [clojure.walk :as walk]
             [datascript.core :as d]
-            [datascript.impl.entity :as de]
             [logseq.common.config :as common-config]
             [logseq.common.date :as common-date]
             [logseq.common.util :as common-util]
@@ -14,8 +13,10 @@
             [logseq.common.util.page-ref :as page-ref]
             [logseq.common.uuid :as common-uuid]
             [logseq.db :as ldb]
+            [logseq.db.common.entity-plus :as entity-plus]
             [logseq.db.common.order :as db-order]
             [logseq.db.frontend.class :as db-class]
+            [logseq.db.frontend.entity-util :as entity-util]
             [logseq.graph-parser.mldoc :as gp-mldoc]
             [logseq.graph-parser.property :as gp-property]
             [logseq.graph-parser.text :as text]
@@ -41,6 +42,20 @@
                   "")))
          (string/join))))
 
+(defn- inline-nodes->plain-text
+  "Collect visible text from mldoc inline AST, stripping Emphasis wrappers.
+   File-link labels can be Plain or nested Emphasis; page-name->map requires a string."
+  [nodes]
+  (->> (tree-seq sequential? seq nodes)
+       (keep (fn [form]
+               (when (and (vector? form)
+                          (#{"Plain" "Spaces" "Verbatim" "Code"} (first form))
+                          (string? (second form)))
+                 (second form))))
+       (apply str)
+       string/trim
+       not-empty))
+
 (defn get-page-reference
   [block format]
   (let [page (cond
@@ -52,8 +67,7 @@
                   (and
                    (= url-type "Page_ref")
                    (and (string? value)
-                        (not (or (common-config/local-relative-asset? value)
-                                 (common-config/draw? value))))
+                        (not (common-config/local-relative-asset? value)))
                    value)
 
                   (and
@@ -68,7 +82,7 @@
 
                   (and
                    (= url-type "File")
-                   (second (first (:label (second block)))))))
+                   (inline-nodes->plain-text (:label (second block))))))
 
                (and (vector? block) (= "Nested_link" (first block)))
                (let [content (:content (last block))]
@@ -164,19 +178,6 @@
      properties)
     []))
 
-(defn- extract-refs-from-property-value
-  [value format]
-  (cond
-    (coll? value)
-    (filter (fn [v] (and (string? v) (not (string/blank? v)))) value)
-    (and (string? value) (= \" (first value) (last value)))
-    nil
-    (string? value)
-    (let [ast (gp-mldoc/inline->edn value (gp-mldoc/default-config format))]
-      (text/extract-refs-from-mldoc-ast ast))
-    :else
-    nil))
-
 (defn- get-page-ref-names-from-properties
   [properties user-config]
   (let [page-refs (->>
@@ -188,14 +189,13 @@
                                                 gp-property/editable-linkable-built-in-properties)
                                          (gp-property/hidden-built-in-properties))
                               (keyword k))))
-                   ;; get links ast
-                   (map last)
-                   (mapcat (fn [value]
-                             (extract-refs-from-property-value value (get user-config :format :markdown))))
-                   ;; comma separated collections
-                   (concat (->> (map second properties)
-                                (filter coll?)
-                                (apply concat))))
+                   (mapcat (fn [[_k v mldoc-ast]]
+                             (concat (when (seq mldoc-ast)
+                                       (text/extract-refs-from-mldoc-ast mldoc-ast))
+                                     (when (coll? v)
+                                       (filter (fn [x]
+                                                 (and (string? x) (not (string/blank? x))))
+                                               v))))))
         page-refs-from-property-names (get-page-refs-from-property-names properties user-config)]
     (->> (concat page-refs page-refs-from-property-names)
          (remove string/blank?)
@@ -226,6 +226,7 @@
                                            (subs (str k) 1)
                                            k)
                                        k (-> (string/lower-case k)
+                                             (string/replace "/" "-")
                                              (string/replace " " "-")
                                              (string/replace "_" "-"))]
                                    (if (gp-property/valid-property-name? (str ":" k))
@@ -265,23 +266,30 @@
    (map last)
    (into {})))
 
+(defn- timestamp->scheduled-or-deadline-value
+  [{:keys [date repetition] timestamp-time :time}]
+  (let [{:keys [year month day]} date
+        day (js/parseInt (str year (common-util/zero-pad month) (common-util/zero-pad day)))]
+    (if (or timestamp-time repetition)
+      (cond-> {:date-int day}
+        timestamp-time
+        (assoc :time timestamp-time)
+        repetition
+        (assoc :repetition repetition))
+      day)))
+
 ;; {"Deadline" {:date {:year 2020, :month 10, :day 20}, :wday "Tue", :time {:hour 8, :min 0}, :repetition [["DoublePlus"] ["Day"] 1], :active true}}
 (defn timestamps->scheduled-and-deadline
   [timestamps]
   (let [timestamps (update-keys timestamps (comp keyword string/lower-case))
         m (some->> (select-keys timestamps [:scheduled :deadline])
                    (map (fn [[k v]]
-                          (let [{:keys [date repetition]} v
-                                {:keys [year month day]} date
-                                day (js/parseInt (str year (common-util/zero-pad month) (common-util/zero-pad day)))]
-                            (cond->
-                             (case k
-                               :scheduled
-                               {:scheduled day}
-                               :deadline
-                               {:deadline day})
-                              repetition
-                              (assoc :repeated? true))))))]
+                          (let [value (timestamp->scheduled-or-deadline-value v)]
+                            (case k
+                              :scheduled
+                              {:scheduled value}
+                              :deadline
+                              {:deadline value})))))]
     (apply merge m)))
 
 (defn- convert-page-if-journal-impl
@@ -296,8 +304,11 @@
                  ;; for page names to change which breaks looking up journal refs for unconfigured journal pages
                  (if export-to-db-graph? [date-formatter] (date-time-util/safe-journal-title-formatters date-formatter))))]
       (if day
-        (let [original-page-name' (date-time-util/int->journal-title day date-formatter)]
-          [original-page-name' (common-util/page-name-sanity-lc original-page-name') day])
+        (let [original-page-name' (date-time-util/int->journal-title day date-formatter)
+              default-journal-page-name (date-time-util/int->journal-title day date-time-util/default-journal-title-formatter)]
+          [original-page-name'
+           (common-util/page-name-sanity-lc (if export-to-db-graph? original-page-name' default-journal-page-name))
+           day])
         [original-page-name page-name day]))))
 
 (def convert-page-if-journal (memoize convert-page-if-journal-impl))
@@ -305,24 +316,56 @@
 ;; Hack to detect export as some fns are too deeply nested to be refactored to get explicit option
 (def *export-to-db-graph? (atom false))
 
+(defn- get-page
+  "Similar to get-page but only for file graphs"
+  [db page-name]
+  (when (and db (string? page-name))
+    (d/entity db
+              (first (sort (map :e (entity-util/get-pages-by-name db page-name)))))))
+
+(defn- stored-block-attr
+  "Read a scalar from datoms. Journal `:block/title` on Entity is computed from
+  `title-format` and must not be used as a write-back value."
+  [db eid attr]
+  (when (and db eid)
+    (:v (first (d/datoms db :eavt eid attr)))))
+
 (defn- page-name-string->map
   [original-page-name db date-formatter
-   {:keys [with-timestamp? page-uuid from-page class? skip-existing-page-check?]}]
-  (let [db-based? (ldb/db-based-graph? db)
+   {:keys [with-timestamp? page-uuid from-page class? skip-existing-page-check? skip-journal?]}]
+  (let [db-based? (entity-plus/db-based-graph? db)
         original-page-name (common-util/remove-boundary-slashes original-page-name)
-        [original-page-name' page-name journal-day] (convert-page-if-journal original-page-name date-formatter {:export-to-db-graph? @*export-to-db-graph?})
+        [original-page-name' page-name journal-day]
+        (if skip-journal?
+          [original-page-name (common-util/page-name-sanity-lc original-page-name) nil]
+          (convert-page-if-journal original-page-name date-formatter {:export-to-db-graph? @*export-to-db-graph?}))
         namespace? (and (or (not db-based?) @*export-to-db-graph?)
+                        (not journal-day)
                         (not (boolean (text/get-nested-page-name original-page-name')))
                         (text/namespace-page? original-page-name'))
         page-entity (when (and db (not skip-existing-page-check?))
-                      (if class?
+                      (cond
+                        journal-day
+                        (ldb/get-journal-page-by-day db journal-day)
+
+                        (and class? db-based?)
                         (some->> (ldb/page-exists? db original-page-name' #{:logseq.class/Tag})
                                  first
                                  (d/entity db))
-                        (ldb/get-page db original-page-name')))
-        original-page-name' (or from-page (:block/title page-entity) original-page-name')
+
+                        :else
+                        (get-page db original-page-name')))
+        original-page-name' (or from-page
+                                (stored-block-attr db (:db/id page-entity) :block/title)
+                                original-page-name')
+        page-name' (cond
+                     (and journal-day page-entity)
+                     (stored-block-attr db (:db/id page-entity) :block/name)
+                     (and journal-day (or db-based? @*export-to-db-graph?))
+                     (common-util/page-name-sanity-lc original-page-name')
+                     :else page-name)
         page (merge
-              {:block/name page-name
+              {:block/name page-name'
                :block/title original-page-name'}
               (when (and original-page-name
                          (not= (string/lower-case original-page-name)
@@ -366,6 +409,12 @@
   [s]
   (string/replace s "#" "HashTag-"))
 
+(defn- page-entity?
+  "Support DB or file graphs because of exporter"
+  [entity]
+  (or (entity-util/page? entity)
+      (contains? #{"page" "journal"} (:block/type entity))))
+
 ;; TODO: refactor
 (defn page-name->map
   "Create a page's map structure given a original page name (string).
@@ -377,25 +426,25 @@
   [original-page-name db with-timestamp? date-formatter
    & {:keys [page-uuid class?] :as options}]
   (when-not (and db (common-util/uuid-string? original-page-name)
-                 (not (ldb/page? (d/entity db [:block/uuid (uuid original-page-name)]))))
-    (let [db-based? (ldb/db-based-graph? db)
+                 (not (page-entity? (d/entity db [:block/uuid (uuid original-page-name)]))))
+    (let [db-based? (entity-plus/db-based-graph? db)
           original-page-name (cond-> (string/trim original-page-name)
                                db-based?
                                sanitize-hashtag-name)
           [page _page-entity] (cond
-                                (and original-page-name (string? original-page-name))
-                                (page-name-string->map original-page-name db date-formatter
-                                                       (assoc options :with-timestamp? with-timestamp?))
-                                :else
-                                (let [page (cond (and (map? original-page-name) (:block/uuid original-page-name))
-                                                 original-page-name
+                               (and original-page-name (string? original-page-name))
+                               (page-name-string->map original-page-name db date-formatter
+                                                      (assoc options :with-timestamp? with-timestamp?))
+                               :else
+                               (let [page (cond (and (map? original-page-name) (:block/uuid original-page-name))
+                                                original-page-name
 
-                                                 (map? original-page-name)
-                                                 (assoc original-page-name :block/uuid (or page-uuid (d/squuid)))
+                                                (map? original-page-name)
+                                                (assoc original-page-name :block/uuid (or page-uuid (d/squuid)))
 
-                                                 :else
-                                                 nil)]
-                                  [page nil]))]
+                                                :else
+                                                nil)]
+                                 [page nil]))]
       (when page
         (if db-based?
           (let [tags (if class? [:logseq.class/Tag]
@@ -420,7 +469,9 @@
                                                 p)]
                                         (when (string? p)
                                           (let [p (or (text/get-nested-page-name p) p)]
-                                            (if (and (text/namespace-page? p) (not tag?))
+                                            (if (and (text/namespace-page? p)
+                                                     (not (common-date/valid-journal-title-with-slash? p))
+                                                     (not tag?))
                                               (common-util/split-namespace-pages p)
                                               [p])))))
                                     col)
@@ -457,7 +508,7 @@
 (defn- with-page-refs-and-tags
   [{:keys [title body tags refs marker priority] :as block} db date-formatter {:keys [structured-tags]
                                                                                :or {structured-tags #{}}}]
-  (let [db-based? (and (ldb/db-based-graph? db) (not @*export-to-db-graph?))
+  (let [db-based? (and (entity-plus/db-based-graph? db) (not @*export-to-db-graph?))
         refs (->> (concat tags refs (when-not db-based? [marker priority]))
                   (remove string/blank?)
                   (distinct))
@@ -551,11 +602,6 @@
           (some-> custom-id parse-uuid)))
       (d/squuid)))
 
-(defn get-page-refs-from-properties
-  [properties db date-formatter user-config]
-  (let [page-refs (get-page-ref-names-from-properties properties user-config)]
-    (map (fn [page] (page-name->map page db true date-formatter)) page-refs)))
-
 (defn- with-page-block-refs
   [block db date-formatter opts]
   (some-> block
@@ -585,9 +631,11 @@
     (mapv macro->block @*result)))
 
 (defn with-pre-block-if-exists
-  [blocks body pre-block-properties encoded-content {:keys [db date-formatter user-config]}]
+  [blocks body pre-block-properties encoded-content {:keys [db date-formatter export-to-db-graph? format]
+                                                    :or {format :markdown}}]
   (let [first-block (first blocks)
         first-block-start-pos (get-in first-block [:block/meta :start_pos])
+        format' (or (:block/format first-block) format)
 
         ;; Add pre-block
         blocks (if (or (> first-block-start-pos 0)
@@ -595,23 +643,29 @@
                  (cons
                   (merge
                    (let [content (utf8/substring encoded-content 0 first-block-start-pos)
-                         {:keys [properties properties-order properties-text-values invalid-properties]} pre-block-properties
+                         {:keys [properties properties-order properties-text-values invalid-properties page-refs]} pre-block-properties
                          id (get-custom-id-or-new-id {:properties properties})
-                         property-refs (->> (get-page-refs-from-properties
-                                             properties db date-formatter
-                                             user-config)
-                                            (map :block/title))
+                         ;; extract-properties already collected these from the drawer AST
+                         property-refs (->> page-refs
+                                            (map (fn [page]
+                                                   (:block/title (page-name->map page db true date-formatter)))))
                          pre-block? (if (:heading properties) false true)
-                         block {:block/uuid id
-                                :block/title content
-                                :block/level 1
-                                :block/properties properties
-                                :block/properties-order (vec properties-order)
-                                :block/properties-text-values properties-text-values
-                                :block/invalid-properties invalid-properties
-                                :block/pre-block? pre-block?
-                                :block/macros (extract-macros-from-ast body)
-                                :block.temp/ast-body body}
+                         title (if export-to-db-graph?
+                                 (string/trim (gp-property/remove-properties format' content))
+                                 content)
+                         block (cond-> {:block/uuid id
+                                        :block/title title
+                                        :block/level 1
+                                        :block/properties properties
+                                        :block/properties-order (vec properties-order)
+                                        :block/properties-text-values properties-text-values
+                                        :block/invalid-properties invalid-properties
+                                        :block/pre-block? pre-block?
+                                        :block.temp/ast-body body}
+                                 export-to-db-graph?
+                                 (assoc :block.temp/ast-blocks body)
+                                 (not export-to-db-graph?)
+                                 (assoc :block/macros (extract-macros-from-ast body)))
                          {:keys [tags refs]}
                          (with-page-block-refs {:body body :refs property-refs} db date-formatter {})]
                      (cond-> block
@@ -619,7 +673,8 @@
                        (assoc :block/tags tags)
                        true
                        (assoc :block/refs (concat refs (:block-refs pre-block-properties)))))
-                   (select-keys first-block [:block/format :block/page]))
+                   (cond-> (select-keys first-block [:block/format :block/page])
+                     format' (assoc :block/format format')))
                   blocks)
                  blocks)]
     blocks))
@@ -631,7 +686,7 @@
     properties))
 
 (defn- construct-block
-  [block properties* timestamps body encoded-content format pos-meta {:keys [block-pattern db date-formatter remove-properties? db-graph-mode? export-to-db-graph?]}]
+  [block properties* timestamps body encoded-content format pos-meta {:keys [block-pattern db date-formatter remove-properties? remove-logbook? remove-deadline-scheduled? db-graph-mode? export-to-db-graph?]}]
   (let [id (get-custom-id-or-new-id properties*)
         block-tags (and export-to-db-graph? (get-in properties* [:properties :tags]))
         ;; For export, remove tags from properties as they are being converted to classes
@@ -673,7 +728,11 @@
                 block)
         title (cond->> (get-block-content encoded-content block format pos-meta block-pattern)
                 remove-properties?
-                (gp-property/remove-properties (get block :format :markdown)))
+                (#(gp-property/remove-properties (get block :format :markdown) % (:marker block)))
+                remove-logbook?
+                (gp-property/remove-logbook)
+                remove-deadline-scheduled?
+                (gp-property/remove-deadline-scheduled))
         block (assoc block :block/title title)
         block (if (seq timestamps)
                 (merge block (timestamps->scheduled-and-deadline timestamps))
@@ -743,41 +802,38 @@
                block-idx 0
                timestamps {}
                properties {}
-               body []]
+               body []
+               prev-block-num 0]
           (if (seq ast-blocks)
             (let [[ast-block pos-meta] (first ast-blocks)]
               (cond
                 (paragraph-timestamp-block? ast-block)
-                (let [timestamps (extract-timestamps ast-block)
-                      timestamps' (merge timestamps timestamps)]
-                  (recur headings (rest ast-blocks) (inc block-idx) timestamps' properties body))
+                (let [ts (extract-timestamps ast-block)
+                      timestamps' (merge timestamps ts)]
+                  (recur headings (rest ast-blocks) (inc block-idx) timestamps' properties body (inc prev-block-num)))
 
                 (gp-property/properties-ast? ast-block)
                 (let [properties (extract-properties (second ast-block) (assoc user-config :format format))]
-                  (recur headings (rest ast-blocks) (inc block-idx) timestamps properties body))
+                  (recur headings (rest ast-blocks) (inc block-idx) timestamps properties body (inc prev-block-num)))
 
                 (heading-block? ast-block)
-                ;; for db-graphs cut multi-line when there is property, deadline/scheduled or logbook text in :block/title
-                (let [cut-multiline? (and export-to-db-graph?
-                                          (when-let [prev-block (first (get all-blocks (dec block-idx)))]
-                                            (or (and (gp-property/properties-ast? prev-block)
-                                                     (not= "Custom" (ffirst (get all-blocks (- block-idx 2)))))
-                                                (= ["Drawer" "logbook"] (take 2 prev-block))
-                                                (and (= "Paragraph" (first prev-block))
-                                                     (seq (set/intersection (set (flatten prev-block)) #{"Deadline" "Scheduled"}))))))
+                (let [cut-multiline? (and export-to-db-graph? (= prev-block-num 0))
+                      prev-blocks (map first (subvec all-blocks (max 0 (- block-idx prev-block-num)) block-idx))
                       pos-meta' (if cut-multiline?
                                   pos-meta
                                   ;; fix start_pos
                                   (assoc pos-meta :end_pos
                                          (if (seq headings)
-                                           (get-in (last headings) [:meta :start_pos])
+                                           (get-in (peek headings) [:meta :start_pos])
                                            nil)))
-                      ;; Remove properties text from custom queries in db graphs
+                      ;; Remove properties, deadline/scheduled and logbook text from title in db graphs
                       options' (assoc options
                                       :remove-properties?
-                                      (and export-to-db-graph?
-                                           (and (gp-property/properties-ast? (first (get all-blocks (dec block-idx))))
-                                                (= "Custom" (ffirst (get all-blocks (- block-idx 2)))))))
+                                      (and export-to-db-graph? (some gp-property/properties-ast? prev-blocks))
+                                      :remove-logbook?
+                                      (and export-to-db-graph? (some #(= ["Drawer" "logbook"] (take 2 %)) prev-blocks))
+                                      :remove-deadline-scheduled?
+                                      (and export-to-db-graph? (some #(seq (set/intersection (set (flatten %)) #{"Deadline" "Scheduled"})) prev-blocks)))
                       block' (construct-block ast-block properties timestamps body encoded-content format pos-meta' options')
                       block'' (cond
                                 db-graph-mode?
@@ -786,16 +842,15 @@
                                 (assoc block' :block.temp/ast-blocks (cons ast-block body))
                                 :else
                                 (assoc block' :macros (extract-macros-from-ast (cons ast-block body))))]
-
-                  (recur (conj headings block'') (rest ast-blocks) (inc block-idx) {} {} []))
+                  (recur (conj headings block'') (rest ast-blocks) (inc block-idx) {} {} [] 0))
 
                 :else
-                (recur headings (rest ast-blocks) (inc block-idx) timestamps properties (conj body ast-block))))
+                (recur headings (rest ast-blocks) (inc block-idx) timestamps properties (conj body ast-block) (inc prev-block-num))))
             [(-> (reverse headings)
                  sanity-blocks-data)
              body
              properties]))
-        result (with-pre-block-if-exists blocks body pre-block-properties encoded-content options)]
+        result (with-pre-block-if-exists blocks body pre-block-properties encoded-content (assoc options :format format))]
     (map #(dissoc % :block/meta) result)))
 
 (defn with-parent-and-order
@@ -804,123 +859,50 @@
                                (fn [b]
                                  (not= "macro" (:block/type b)))
                                blocks)
-        result (loop [blocks (map (fn [block] (assoc block :block/level-spaces (:block/level block))) blocks)
-                      parents [{:page/id page-id     ; db id or a map {:block/name "xxx"}
-                                :block/level 0
-                                :block/level-spaces 0}]
+        result (loop [remaining-blocks blocks
+                      frames [{:ref page-id :level 0 :indent 0}]
                       result []]
-                 (if (empty? blocks)
-                   (map #(dissoc % :block/level-spaces) result)
-                   (let [[block & others] blocks
-                         level-spaces (:block/level-spaces block)
-                         {uuid' :block/uuid :block/keys [level parent] :as last-parent} (last parents)
-                         parent-spaces (:block/level-spaces last-parent)
-                         [blocks parents result]
+                 (if (empty? remaining-blocks)
+                   result
+                   (let [[block & others] remaining-blocks
+                         input-level (:block/level block)
+                         [ancestor-frames last-popped-frame]
+                         (loop [stack frames
+                                last-popped-frame nil]
+                           (let [top-frame (peek stack)]
+                             (if (< input-level (:indent top-frame))
+                               (recur (pop stack) top-frame)
+                               [stack last-popped-frame])))
+                         {:keys [level parent indent] :as top-frame} (peek ancestor-frames)
+                         [resolved-block base-frames comparison-indent]
                          (cond
-                           (= level-spaces parent-spaces)        ; sibling
-                           (let [block (assoc block
-                                              :block/parent parent
-                                              :block/level level)
-                                 parents' (conj (vec (butlast parents)) block)
-                                 result' (conj result block)]
-                             [others parents' result'])
+                           (= input-level indent)               ; sibling
+                           [(assoc block :block/parent parent :block/level level)
+                            (pop ancestor-frames)
+                            input-level]
 
-                           (> level-spaces parent-spaces)         ; child
-                           (let [parent (if uuid' [:block/uuid uuid'] (:page/id last-parent))
-                                 block (cond->
-                                        (assoc block
-                                               :block/parent parent)
-                                         ;; fix block levels with wrong order
-                                         ;; For example:
-                                         ;;   - a
-                                         ;; - b
-                                         ;; What if the input indentation is two spaces instead of 4 spaces
-                                         (>= (- level-spaces parent-spaces) 1)
-                                         (assoc :block/level (inc level)))
-                                 parents' (conj parents block)
-                                 result' (conj result block)]
-                             [others parents' result'])
+                           (nil? last-popped-frame)              ; child
+                           [(cond-> (assoc block :block/parent (:ref top-frame))
+                              ;; A jump in input indentation adds one tree level.
+                              (>= (- input-level indent) 1)
+                              (assoc :block/level (inc level)))
+                            ancestor-frames
+                            input-level]
 
-                           (< level-spaces parent-spaces)
-                           (cond
-                             (some #(= (:block/level-spaces %) (:block/level-spaces block)) parents) ; outdent
-                             (let [parents' (vec (filter (fn [p] (<= (:block/level-spaces p) level-spaces)) parents))
-                                   blocks (cons (assoc (first blocks)
-                                                       :block/level (dec level))
-                                                (rest blocks))]
-                               [blocks parents' result])
-
-                             :else
-                             (let [[f r] (split-with (fn [p] (<= (:block/level-spaces p) level-spaces)) parents)
-                                   left (first r)
-                                   parent-id (if-let [block-id (:block/uuid (last f))]
-                                               [:block/uuid block-id]
-                                               page-id)
-                                   block (assoc block
-                                                :block/parent parent-id
-                                                :block/level (:block/level left)
-                                                :block/level-spaces (:block/level-spaces left))
-
-                                   parents' (->> (concat f [block]) vec)
-                                   result' (conj result block)]
-                               [others parents' result'])))]
-                     (recur blocks parents result))))
+                           :else                                ; irregular outdent
+                           ;; Reuse the nearest removed indentation slot for later siblings.
+                           [(assoc block
+                                   :block/parent (or (:ref top-frame) page-id)
+                                   :block/level (:level last-popped-frame))
+                            ancestor-frames
+                            (:indent last-popped-frame)])
+                         frame {:ref (when-let [block-uuid (:block/uuid resolved-block)]
+                                       [:block/uuid block-uuid])
+                                :parent (:block/parent resolved-block)
+                                :level (:block/level resolved-block)
+                                :indent comparison-indent}]
+                     (recur others
+                            (conj base-frames frame)
+                            (conj result resolved-block)))))
         result' (map (fn [block] (assoc block :block/order (db-order/gen-key))) result)]
     (concat result' other-blocks)))
-
-(defn extract-plain
-  "Extract plain elements including page refs"
-  [repo content]
-  (let [ast (gp-mldoc/->edn repo content :markdown)
-        *result (atom [])]
-    (walk/prewalk
-     (fn [f]
-       (cond
-           ;; tag
-         (and (vector? f)
-              (= "Tag" (first f)))
-         nil
-
-           ;; nested page ref
-         (and (vector? f)
-              (= "Nested_link" (first f)))
-         (swap! *result conj (:content (second f)))
-
-           ;; page ref
-         (and (vector? f)
-              (= "Link" (first f))
-              (map? (second f))
-              (vector? (:url (second f)))
-              (= "Page_ref" (first (:url (second f)))))
-         (swap! *result conj
-                (:full_text (second f)))
-
-           ;; plain
-         (and (vector? f)
-              (= "Plain" (first f)))
-         (swap! *result conj (second f))
-
-         :else
-         f))
-     ast)
-    (-> (string/trim (apply str @*result))
-        text/page-ref-un-brackets!)))
-
-(defn extract-refs-from-text
-  [repo db text date-formatter]
-  (when (string? text)
-    (let [ast-refs (gp-mldoc/get-references text (gp-mldoc/get-default-config repo :markdown))
-          page-refs (map #(get-page-reference % :markdown) ast-refs)
-          block-refs (map get-block-reference ast-refs)
-          refs' (->> (concat page-refs block-refs)
-                     (remove string/blank?)
-                     distinct)]
-      (-> (map #(cond
-                  (de/entity? %)
-                  {:block/uuid (:block/uuid %)}
-                  (common-util/uuid-string? %)
-                  {:block/uuid (uuid %)}
-                  :else
-                  (page-name->map % db true date-formatter))
-               refs')
-          set))))

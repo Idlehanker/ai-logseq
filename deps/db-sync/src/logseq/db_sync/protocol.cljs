@@ -1,0 +1,19 @@
+(ns logseq.db-sync.protocol
+  (:require [logseq.db-sync.common :as common]))
+
+(defn parse-message [raw]
+  (try
+    (let [data (js->clj (js/JSON.parse raw) :keywordize-keys true)]
+      (when (map? data)
+        data))
+    (catch :default _
+      nil)))
+
+(defn encode-message [m]
+  (common/json-stringify m))
+
+(defn transit->tx [value]
+  (common/read-transit value))
+
+(defn tx->transit [tx-data]
+  (common/write-transit tx-data))

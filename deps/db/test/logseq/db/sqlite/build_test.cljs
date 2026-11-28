@@ -6,7 +6,25 @@
             [logseq.db.frontend.entity-util :as entity-util]
             [logseq.db.frontend.property :as db-property]
             [logseq.db.sqlite.build :as sqlite-build]
+            [logseq.db.sqlite.export :as sqlite-export]
             [logseq.db.test.helper :as db-test]))
+
+(deftest build-journals-with-current-title-format
+  (doseq [formatter [nil "yyyy/MM/dd"]]
+    (let [conn (db-test/create-conn)]
+      (when formatter
+        (d/transact! conn [[:db/add :logseq.class/Journal :logseq.property.journal/title-format formatter]]))
+      (sqlite-build/create-blocks
+       conn
+       [{:page {:block/title "References"
+                :build/properties {:date [:build/page {:build/journal 20240102}]}}}])
+      (let [journal (ldb/get-journal-page-by-day @conn 20240102)
+            expected (if formatter "2024/01/02" "Jan 2nd, 2024")]
+        (is (= expected (:block/title journal)))
+        (is (= (if formatter "2024/01/02" "jan 2nd, 2024") (:block/name journal)))
+        (is (= #uuid "00000001-2024-0102-0000-000000000000" (:block/uuid journal)))
+        (is (= (:db/id journal)
+               (:db/id (:user.property/date (ldb/get-page @conn "References")))))))))
 
 (deftest build-tags
   (let [conn (db-test/create-conn)
@@ -199,6 +217,28 @@
     (is (= block-uuid (:block/uuid (db-test/find-block-by-content @conn "hi"))))
     (is (contains? (:block/refs block-with-block-ref) (db-test/find-block-by-content @conn "hi")))))
 
+(deftest build-class-page-name-from-title
+  (testing "user tag with a random ident suffix is named from its title"
+    (let [conn (db-test/create-conn-with-blocks
+                {:classes {:user.class/warning-A04sq4Ln {:block/title "warning"}}})
+          tag (d/entity @conn :user.class/warning-A04sq4Ln)]
+      (is (= "warning" (:block/title tag)))
+      (is (= "warning" (:block/name tag))
+          "Tag page :block/name matches the title, not the ident suffix")))
+
+  (testing "graph-human import uses the title for the tag page name"
+    (let [conn (db-test/create-conn-with-import-map
+                {::sqlite-export/export-type :graph-human
+                 :classes {:user.class/cite-X7ab12Cd {:block/title "cite"}}
+                 :pages-and-blocks
+                 [{:page {:block/title "page1"}
+                   :blocks [{:block/title "some text"
+                             :build/tags #{:user.class/cite-X7ab12Cd}}]}]})
+          tag (d/entity @conn :user.class/cite-X7ab12Cd)]
+      (is (= "cite" (:block/title tag)))
+      (is (= "cite" (:block/name tag))
+          "Imported tag page is named from its title, not the ident suffix"))))
+
 (deftest build-class-and-property-pages
   (let [class-uuid (random-uuid)
         property-uuid (random-uuid)
@@ -224,6 +264,44 @@
                      @conn [:block/uuid property-uuid])
                 (map #(:block/title (d/entity @conn %)))))
         "Property page has correct blocks")))
+
+(deftest build-class-extends-rejects-cycles
+  (testing "self cycle"
+    (is (thrown-with-msg?
+         js/Error
+         #"Cycle detected in :build/class-extends"
+         (sqlite-build/build-blocks-tx
+          {:classes {:user.class/A {:build/class-extends [:user.class/A]}}}))))
+  (testing "deprecated class parent self cycle"
+    (is (thrown-with-msg?
+         js/Error
+         #"Cycle detected in :build/class-extends"
+         (sqlite-build/build-blocks-tx
+          {:classes {:user.class/A {:build/class-parent :user.class/A}}}))))
+  (testing "deprecated class parent takes precedence"
+    (let [txs (sqlite-build/build-blocks-tx
+               {:classes {:user.class/A {:build/class-parent :user.class/B
+                                         :build/class-extends [:user.class/A]}
+                          :user.class/B {}}})
+          class-a (some #(when (= :user.class/A (:db/ident %)) %) (:init-tx txs))
+          class-b (some #(when (= :user.class/B (:db/ident %)) %) (:init-tx txs))]
+      (is (= [(:db/id class-b)]
+             (:logseq.property.class/extends class-a)))))
+  (testing "multi-class cycle"
+    (is (thrown-with-msg?
+         js/Error
+         #"Cycle detected in :build/class-extends"
+         (sqlite-build/build-blocks-tx
+          {:classes {:user.class/A {:build/class-extends [:user.class/B]}
+                     :user.class/B {:build/class-extends [:user.class/C]}
+                     :user.class/C {:build/class-extends [:user.class/A]}}}))))
+  (testing "diamond inheritance without a cycle"
+    (is (map?
+         (sqlite-build/build-blocks-tx
+          {:classes {:user.class/A {}
+                     :user.class/B {:build/class-extends [:user.class/A]}
+                     :user.class/C {:build/class-extends [:user.class/A]}
+                     :user.class/D {:build/class-extends [:user.class/B :user.class/C]}}})))))
 
 (deftest property-value-with-properties-and-tags
   (let [conn (db-test/create-conn-with-blocks
@@ -274,3 +352,30 @@
     (is (entity-util/property? (d/entity @conn :other.property/p1)))
     (is (entity-util/class? (d/entity @conn :user.class/C1)))
     (is (entity-util/class? (d/entity @conn :other.class/C1)))))
+
+(deftest build-preserves-class-property-ordering-for-export
+  (let [class-properties-c1 [:user.property/p2 :user.property/p1 :user.property/p3]
+        class-properties-c2 [:user.property/p4 :user.property/p2 :user.property/p3]
+        another-class-properties-c1 [:user.property/p5]
+        another-class-properties-c2 [:user.property/p6]
+        another-class-properties-c3 [:user.property/p6 :user.property/p5]
+        conn (db-test/create-conn-with-blocks
+              {:properties {:user.property/p1 {:logseq.property/type :default}
+                            :user.property/p2 {:logseq.property/type :default}
+                            :user.property/p3 {:logseq.property/type :default}
+                            :user.property/p4 {:logseq.property/type :default}
+                            :user.property/p5 {:logseq.property/type :default}
+                            :user.property/p6 {:logseq.property/type :default}}
+               :classes {:user.class/C1 {:build/class-properties class-properties-c1}
+                         :user.class/C2 {:build/class-properties class-properties-c2}
+                         :user.class/AnotherC1 {:build/class-properties another-class-properties-c1}
+                         :user.class/AnotherC2 {:build/class-properties another-class-properties-c2}
+                         :user.class/AnotherC3 {:build/class-properties another-class-properties-c3}}})
+        export-map (sqlite-export/build-export @conn {:export-type :graph-ontology})]
+    (is (= class-properties-c1
+           (get-in export-map [:classes :user.class/C1 :build/class-properties])))
+    (is (= class-properties-c2
+           (get-in export-map [:classes :user.class/C2 :build/class-properties])))
+    (is (= another-class-properties-c3
+           (get-in export-map [:classes :user.class/AnotherC3 :build/class-properties]))
+        "Later class-level ordering constraint :p6 before :p5 is preserved")))

@@ -1,28 +1,39 @@
 (ns frontend.util.page
   "Provides util fns for page blocks"
-  (:require [frontend.db :as db]
-            [frontend.state :as state]
+  (:require [frontend.state :as state]
             [frontend.util :as util]))
 
 (defn get-current-page-uuid
   "Fetch the current page's uuid with same approach as get-current-page-id"
   []
-  (or (:block/uuid (db/get-page (state/get-current-page)))
-      (get-in (first (state/get-editor-args)) [:block :block/page :block/uuid])))
+  (let [current-page (state/get-current-page)]
+    (or (when (and (string? current-page)
+                   (util/uuid-string? current-page))
+          (uuid current-page))
+        (get-in (first (state/get-editor-args)) [:block :block/page :block/uuid]))))
 
 (defn get-current-page-id
   "Fetches the current page id. Looks up page based on latest route and if
   nothing is found, gets page of last edited block"
   []
-  (let [page-name (state/get-current-page)]
-    (:db/id (db/get-page page-name))))
+  (or (get-in (first (state/get-editor-args)) [:block :block/page :db/id])
+      (get-in (first (state/get-editor-args)) [:block :db/id])))
 
-(defn get-page-file-rpath
-  "Gets the file path of a page. If no page is given, detects the current page.
-Returns nil if no file path is found or no page is detected or given"
-  ([]
-   (when-let [page-id (get-current-page-id)]
-     (get-in (db/entity page-id) [:block/file :file/path])))
-  ([page-name]
-   (when-let [page-name' (some-> page-name util/page-name-sanity-lc)]
-     (get-in (db/get-page page-name') [:block/file :file/path]))))
+(defn entity-is-current-page?
+  "True when the page-ref/tag entity is the page currently being viewed.
+   `current-page` is typically `state/get-current-page` (uuid string or page name)."
+  ([entity]
+   (entity-is-current-page? entity (state/get-current-page)))
+  ([entity current-page]
+   (boolean
+    (when (and entity current-page)
+      (let [current (str current-page)
+            ids (cond
+                  (uuid? entity) [(str entity)]
+                  (string? entity) [entity]
+                  (map? entity)
+                  (keep identity
+                        [(some-> (:block/uuid entity) str)
+                         (:block/name entity)])
+                  :else nil)]
+        (some #(= current %) ids))))))

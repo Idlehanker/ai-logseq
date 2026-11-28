@@ -3,16 +3,16 @@
   search. Most of these fns depend on the search protocol"
   (:require [clojure.string :as string]
             [frontend.common.search-fuzzy :as fuzzy]
-            [frontend.db :as db]
             [frontend.db.async :as db-async]
             [frontend.search.agency :as search-agency]
             [frontend.search.protocol :as protocol]
             [frontend.state :as state]
             [frontend.util :as util]
-            [logseq.common.config :as common-config]
             [promesa.core :as p]))
 
 (def fuzzy-search fuzzy/fuzzy-search)
+(def fuzzy-search-multi fuzzy/fuzzy-search-multi)
+(def hanzi->initials fuzzy/hanzi->initials)
 
 (defn get-engine
   [repo]
@@ -21,9 +21,12 @@
 (defn block-search
   [repo q option]
   (when-let [engine (get-engine repo)]
-    (let [q (fuzzy/search-normalize q (state/enable-search-remove-accents?))]
+    (let [remove-accents? (state/enable-search-remove-accents?)
+          q (fuzzy/search-normalize q remove-accents?)]
       (when-not (string/blank? q)
-        (protocol/query engine q option)))))
+        (protocol/query engine q (assoc option
+                                        :feature/enable-search-remove-accents? remove-accents?
+                                        :feature/enable-semantic-search? (state/enable-semantic-search?)))))))
 
 (defn file-search
   ([q]
@@ -32,7 +35,7 @@
    (when-let [repo (state/get-current-repo)]
      (let [q (fuzzy/clean-str q)]
        (when-not (string/blank? q)
-         (p/let [mldoc-exts (set (map name common-config/mldoc-support-formats))
+         (p/let [mldoc-exts #{"markdown" "md"}
                  result (db-async/<get-files repo)
                  files (->> result
                             (map first)
@@ -48,7 +51,8 @@
    (when-let [repo (state/get-current-repo)]
      (when q
        (p/let [q (fuzzy/clean-str q)
-               templates (db-async/<get-tag-objects repo (:db/id (db/entity :logseq.class/Template)))]
+               template-class (state/<invoke-db-worker :thread-api/pull repo [:db/id] :logseq.class/Template)
+               templates (db-async/<get-tag-objects repo (:db/id template-class))]
          (when (seq templates)
            (let [extract-fn :block/title]
              (fuzzy/fuzzy-search templates q {:limit limit

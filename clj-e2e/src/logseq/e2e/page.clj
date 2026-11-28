@@ -4,8 +4,7 @@
             [logseq.e2e.keyboard :as k]
             [logseq.e2e.locator :as loc]
             [logseq.e2e.util :as util]
-            [wally.main :as w]
-            [wally.selectors :as ws])
+            [wally.main :as w])
   (:import (com.microsoft.playwright TimeoutError)))
 
 (defn goto-page
@@ -27,16 +26,27 @@
   ;; Question: what's the best way to close all the popups?
   ;; close popup, exit editing
   ;; (repl/pause)
-  (util/search title)
-  (w/click [(ws/text "Create page") (ws/nth= "0")])
+  (try
+    (util/search title)
+    (let [create-page-item (loc/filter ".search-results > div"
+                                       :has-text (str "Create page called '" title "'"))]
+      (w/wait-for create-page-item)
+      (w/click (.first create-page-item)))
+    (catch TimeoutError _e
+      (k/esc)
+      (util/search title)
+      (let [create-page-item (loc/filter ".search-results > div"
+                                         :has-text (str "Create page called '" title "'"))]
+        (w/wait-for create-page-item)
+        (w/click (.first create-page-item)))))
   (util/wait-editor-visible))
 
 (defn delete-page
   [page-name]
   (goto-page page-name)
-  (w/click "button[title='More']")
+  (w/click ".toolbar-dots-btn")
   (w/click "[role='menuitem'] div:text('Delete page')")
-  (w/click "div[role='alertdialog'] button:text('ok')"))
+  (w/click "div[role='alertdialog'] button:text('Confirm')"))
 
 (defn rename-page
   [old-page-name new-page-name]
@@ -47,15 +57,16 @@
 
 (defn- set-tag-extends
   [extends & [retry-count]]
-  (let [retry-count (or retry-count 5)]
-    (util/wait-timeout 500)
-    (w/click (loc/filter ".property-value" :has-text "root tag"))
-    (let [extends-visible? (mapv #(w/visible? (format "div:has(> button):has(div:text('%s'))" %)) extends)]
-      (if (every? identity extends-visible?)
-        (doseq [extend extends]
-          (w/click (format "div:has(> button):has(div:text('%s'))" extend)))
+  (let [retry-count (or retry-count 20)]
+    (try
+      (util/wait-timeout 500)
+      (w/click (loc/filter ".property-value" :has-text "root tag"))
+      (let [option-selector #(format ".ui__dropdown-menu-content a.menu-link:has-text('%s')" %)]
+        (doseq [parent-tag extends]
+          (w/click (option-selector parent-tag))))
+      (catch TimeoutError e
         (if (zero? retry-count)
-          (throw (ex-info "parent-tag not found" {:extends extends :visible? extends-visible?}))
+          (throw (ex-info "parent-tag not found" {:extends extends} e))
           (do (k/esc)
               (set-tag-extends extends (dec retry-count))))))))
 

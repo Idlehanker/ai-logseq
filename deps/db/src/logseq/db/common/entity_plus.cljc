@@ -1,5 +1,7 @@
 (ns logseq.db.common.entity-plus
   "Add map ops such as assoc/dissoc to datascript Entity.
+   The db-based-graph? checks are still in this ns because it's unclear which of these
+   lower level fns are still used by the graph-parser.
 
    NOTE: This doesn't work for nbb/sci yet because of https://github.com/babashka/sci/issues/639"
   ;; Disable clj linters since we don't support clj
@@ -10,19 +12,15 @@
             [clojure.data :as data]
             [datascript.core :as d]
             [datascript.impl.entity :as entity :refer [Entity]]
-            [logseq.common.util.date-time :as date-time-util]
             [logseq.db.frontend.content :as db-content]
             [logseq.db.frontend.entity-util :as entity-util]
             [logseq.db.frontend.property :as db-property]))
 
 (def nil-db-ident-entities
   "No such entities with these :db/ident, but `(d/entity <db> <ident>)` has been called somewhere."
-  #{:block/tx-id :block/uuid :block/journal-day :block/_refs :block/level :block/heading-level :block/warning
-    ;; File graph only attributes. Can these be removed if this is only called in db graphs?
-    :block/pre-block? :block/scheduled :block/deadline :block/type :block/name :block/marker
-
-    :block.temp/ast-title
-    :block.temp/load-status :block.temp/has-children? :block.temp/ast-body
+  #{:block/tx-id :block/uuid :block/journal-day :block/_refs :block/level :block/heading-level
+    :block/warning :block/name
+    :block.temp/ast-title :block.temp/load-status :block.temp/has-children? :block.temp/ast-body
 
     :db/valueType :db/cardinality :db/ident :db/index
 
@@ -45,7 +43,7 @@
 
 (assert (empty? (last (data/diff immutable-db-ident-entities nil-db-ident-entities))))
 
-(def ^:private lookup-entity @#'entity/lookup-entity)
+(def lookup-entity @#'entity/lookup-entity)
 
 (def ^:private *seen-immutable-entities (volatile! {}))
 
@@ -78,22 +76,18 @@
   (Entity. db e (volatile! false) (volatile! {})))
 
 (defn db-based-graph?
-  "Whether the current graph is db-only"
+  "Whether the current graph is db-only. This should only be used in contexts
+   where both DB and file graph databases are possible e.g. graph-parser"
   [db]
   (when db
     (identical? "db" (:kv/value (entity-memoized db :logseq.kv/db-type)))))
-
-(defn- get-journal-title
-  [db e]
-  (date-time-util/int->journal-title (:block/journal-day e)
-                                     (:logseq.property.journal/title-format (entity-memoized db :logseq.class/Journal))))
 
 (defn- get-block-title
   [^Entity e k default-value]
   (let [db (.-db e)
         db-based? (db-based-graph? db)]
     (if (and db-based? (entity-util/journal? e))
-      (get-journal-title db e)
+      (lookup-entity e k default-value)
       (or
        (get (.-kv e) k)
        (if db-based?
@@ -109,6 +103,30 @@
            (or result' default-value))
          (lookup-entity e k default-value))))))
 
+(defn- entity-class-ids
+  "Ids of the entity's tags plus all their ancestor classes via
+   :logseq.property.class/extends."
+  [db eid]
+  (let [tag-ids (set (map :v (d/datoms db :eavt eid :block/tags)))]
+    (loop [frontier tag-ids
+           seen tag-ids]
+      (if (empty? frontier)
+        seen
+        (let [extends-ids (into #{}
+                                (comp (mapcat #(d/datoms db :eavt % :logseq.property.class/extends))
+                                      (map :v))
+                                frontier)
+              new-ids (into #{} (remove seen) extends-ids)]
+          (recur new-ids (into seen new-ids)))))))
+
+(defn- property-default-applies?
+  "A default defined on a class-declared property only applies to members of
+   those classes. Properties declared by no class keep their global default."
+  [db eid property-eid]
+  (let [declaring-class-ids (set (map :e (d/datoms db :avet :logseq.property.class/properties property-eid)))]
+    (or (empty? declaring-class-ids)
+        (some declaring-class-ids (entity-class-ids db eid)))))
+
 (defn- lookup-kv-with-default-value
   [db ^Entity e k default-value]
   (or
@@ -121,10 +139,13 @@
        ;; property default value
        (when (qualified-keyword? k)
          (when-let [property (entity-memoized db k)]
-           (let [property-type (lookup-entity property :logseq.property/type nil)]
-             (if (keyword-identical? :checkbox property-type)
-               (lookup-entity property :logseq.property/scalar-default-value nil)
-               (lookup-entity property :logseq.property/default-value nil)))))))))
+           (let [property-type (lookup-entity property :logseq.property/type nil)
+                 property-default (if (keyword-identical? :checkbox property-type)
+                                    (lookup-entity property :logseq.property/scalar-default-value nil)
+                                    (lookup-entity property :logseq.property/default-value nil))]
+             (when (and (some? property-default)
+                        (property-default-applies? db (.-eid e) (:db/id property)))
+               property-default))))))))
 
 (defn- get-property-keys
   [^Entity e]
@@ -155,9 +176,7 @@
        (let [db (.-db e)]
          (case k
            :block/raw-title
-           (if (and (db-based-graph? db) (entity-util/journal? e))
-             (get-journal-title db e)
-             (lookup-entity e :block/title default-value))
+           (lookup-entity e :block/title default-value)
 
            :block/properties
            (get-properties e)
@@ -179,6 +198,7 @@
 
            :property/closed-values
            (some->> (lookup-entity e :block/_closed-value-property default-value)
+                    (remove entity-util/recycled?)
                     (sort-by :block/order))
 
            (lookup-kv-with-default-value db e k default-value))))
@@ -220,7 +240,8 @@
    :default
    (extend-type Entity
      cljs.core/IEncodeJS
-     (-clj->js [_this] nil)                 ; avoid `clj->js` overhead when entity was passed to rum components
+     (-clj->js [_this] nil)                 ; avoid `clj->js` overhead when entity is passed to React components
+     (-key->js [_this] nil)
 
      IAssociative
      (-assoc [this k v]

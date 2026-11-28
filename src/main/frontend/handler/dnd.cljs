@@ -1,12 +1,22 @@
 (ns frontend.handler.dnd
   "Provides fns for drag and drop"
-  (:require [frontend.db :as db]
+  (:require [frontend.components.block.comments-model :as comments-model]
             [frontend.handler.block :as block-handler]
             [frontend.handler.editor :as editor-handler]
             [frontend.modules.outliner.op :as outliner-op]
             [frontend.modules.outliner.ui :as ui-outliner-tx]
-            [frontend.util.ref :as ref]
-            [logseq.db :as ldb]))
+            [frontend.util.ref :as ref]))
+
+(defn- top-move-target
+  [target-block]
+  (when-let [parent (:block/parent target-block)]
+    [parent {:top? true}]))
+
+(defn- move-target
+  [target-block top? nested?]
+  (if top?
+    (top-move-target target-block)
+    [target-block {:sibling? (not nested?)}]))
 
 (defn set-drag-image!
   ([e image]
@@ -18,8 +28,7 @@
 
 (defn move-blocks
   [^js event blocks target-block original-block move-to]
-  (let [target-block (db/entity (:db/id target-block))
-        blocks' (map #(db/entity (:db/id %)) blocks)
+  (let [blocks' blocks
         first-block (first blocks')
         top? (= move-to :top)
         nested? (= move-to :nested)
@@ -37,22 +46,12 @@
 
       (every? map? (conj blocks' target-block))
       (let [blocks' (block-handler/get-top-level-blocks blocks')]
-        (ui-outliner-tx/transact!
-         {:outliner-op :move-blocks}
-         (editor-handler/save-current-block!)
-         (if top?
-           (let [first-child?
-                 (= (:block/uuid (:block/parent target-block))
-                    (:block/uuid (ldb/get-left-sibling target-block)))]
-             (if first-child?
-               (when-let [parent (:block/parent target-block)]
-                 (outliner-op/move-blocks! blocks' parent {:sibling? false}))
-               (if-let [before-node (ldb/get-left-sibling target-block)]
-                 (outliner-op/move-blocks! blocks' before-node {:sibling? true})
-                 (when-let [parent (:block/parent target-block)]
-                   (outliner-op/move-blocks! blocks' parent {:sibling? false})))))
-           (outliner-op/move-blocks! blocks' target-block
-                                     {:sibling? (not nested?)}))))
+        (when-let [[target-block opts] (move-target target-block top? nested?)]
+          (when (comments-model/move-allowed? blocks' target-block opts)
+            (ui-outliner-tx/transact!
+             {:outliner-op :move-blocks}
+             (editor-handler/save-current-block!)
+             (outliner-op/move-blocks! blocks' target-block opts)))))
 
       :else
       nil)))

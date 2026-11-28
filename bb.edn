@@ -1,22 +1,23 @@
 {:paths ["scripts/src" "src/main" "src/resources"]
  :deps
  {metosin/malli
-  {:mvn/version "0.16.1"}
-  borkdude/rewrite-edn {:mvn/version "0.4.9"}
+  {:git/url "https://github.com/metosin/malli"
+   :sha     "52ea58a36ff5172b38dfc526ca638afa7226a4a0"}
+  borkdude/rewrite-edn {:mvn/version "0.5.9"}
   logseq/bb-tasks
   #_{:local/root "../bb-tasks"}
   {:git/url "https://github.com/logseq/bb-tasks"
-   :git/sha "70d3edeb287f5cec7192e642549a401f7d6d4263"}
+   :git/sha "7cc218286c03f093996539b8195de56a0ec5df6a"}
   logseq/graph-parser
   {:local/root "deps/graph-parser"}
   org.clj-commons/digest
   {:mvn/version "1.4.100"}
   cheshire/cheshire
-  {:mvn/version "5.12.0"}}
+  {:mvn/version "6.2.0"}}
  :pods
- {clj-kondo/clj-kondo {:version "2024.09.27"}
-  org.babashka/fswatcher {:version "0.0.3"}
-  org.babashka/go-sqlite3 {:version "0.1.0"}}
+ {clj-kondo/clj-kondo {:version "2026.04.15"}
+  org.babashka/fswatcher {:version "0.0.7"}
+  org.babashka/go-sqlite3 {:version "0.3.13"}}
  :tasks
  {dev:desktop-watch
   logseq.tasks.dev.desktop/watch
@@ -39,6 +40,10 @@
 
   dev:app-watch
   logseq.tasks.dev.mobile/app-watch
+
+  dev:mobile-https-cert
+  {:doc "Generate local HTTPS certificate for mobile Shadow CLJS development"
+   :task logseq.tasks.dev.mobile/ensure-dev-ssl-cert-task}
 
   -dev:build-publishing-frontend
   logseq.tasks.dev/build-publishing-frontend
@@ -67,59 +72,55 @@
            (run '-dev:publishing-dev {:parallel true})
            (run '-dev:publishing-release))}
 
-  dev:cli
-  {:doc "Run CLI with current deps/db code. Commands with JS deps are not usable e.g. mcp-server"
-   :task (apply shell {:dir "deps/db"}
-                "yarn nbb-logseq -cp src:../cli/src:../graph-parser/src:../outliner/src -m logseq.cli" *command-line-args*)}
-  dev:db-query
+  dev:query
   {:doc "Query a DB graph's datascript db"
    :requires ([babashka.fs :as fs])
    :task (apply shell {:dir "deps/db" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq script/query.cljs" *command-line-args*)}
+                "pnpm exec nbb-logseq script/query.cljs" *command-line-args*)}
 
-  dev:db-transact
+  dev:transact
   {:doc "Transact against a DB graph's datascript db"
    :requires ([babashka.fs :as fs])
    :task (apply shell {:dir "deps/outliner" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq script/transact.cljs" *command-line-args*)}
+                "pnpm exec nbb-logseq script/transact.cljs" *command-line-args*)}
 
-  dev:db-create
+  dev:create
   {:doc "Create a DB graph given a sqlite.build EDN file"
    :requires ([babashka.fs :as fs])
    :task (apply shell {:dir "deps/db" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq -cp src:../outliner/src:script script/create_graph.cljs" *command-line-args*)}
+                "pnpm exec nbb-logseq -cp src:../outliner/src:script script/create_graph.cljs" *command-line-args*)}
 
-  dev:db-diff
-  {:doc "Diffs two DB graphs"
-   :requires ([babashka.fs :as fs])
-   :task (apply shell {:dir "deps/db" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq script/diff_graphs.cljs" *command-line-args*)}
+  dev:create-clojure-log-graph
+  {:doc "Import local clojure-log chats into a DB graph"
+   :task (apply shell {:dir "deps/outliner"}
+                "pnpm exec nbb-logseq ../../scripts/src/logseq/tasks/db_graph/create_graph_with_clojure_irc_history.cljs"
+                *command-line-args*)}
 
-  dev:db-import
+  dev:import
   {:doc "Import a file graph to db graph"
    :requires ([babashka.fs :as fs])
    :task (apply shell {:dir "deps/graph-parser" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq -cp src:../outliner/src script/db_import.cljs" *command-line-args*)}
+                "pnpm exec nbb-logseq -cp src:../outliner/src script/db_import.cljs" *command-line-args*)}
 
-  dev:db-import-many
+  dev:import-many
   {:doc "Import multiple file graphs to db graphs"
    :task logseq.tasks.dev/db-import-many}
 
-  dev:db-datoms
+  dev:datoms
   {:doc "Write db's datoms to a file"
    :requires ([babashka.fs :as fs])
    :task (apply shell {:dir "deps/db" :extra-env {"ORIGINAL_PWD" (fs/cwd)}}
-                "yarn -s nbb-logseq script/dump_datoms.cljs"
+                "pnpm exec nbb-logseq script/dump_datoms.cljs"
                 *command-line-args*)}
 
   dev:diff-datoms
   logseq.tasks.dev/diff-datoms
 
-  dev:npx-cap-run-ios
-  logseq.tasks.dev.mobile/npx-cap-run-ios
+  dev:cap-run-ios
+  logseq.tasks.dev.mobile/cap-run-ios
 
   -dev:ios-app
-  {:depends [dev:app-watch dev:npx-cap-run-ios]}
+  {:depends [dev:app-watch dev:cap-run-ios]}
 
   dev:ios-app
   {:doc "iOS development environment"
@@ -128,11 +129,11 @@
   release:ios-app
   logseq.tasks.dev.mobile/run-ios-release
 
-  dev:npx-cap-run-android
-  logseq.tasks.dev.mobile/npx-cap-run-android
+  dev:cap-run-android
+  logseq.tasks.dev.mobile/cap-run-android
 
   -dev:android-app
-  {:depends [dev:app-watch dev:npx-cap-run-android]}
+  {:depends [dev:app-watch dev:cap-run-android]}
 
   dev:android-app
   {:doc "Android development environment"
@@ -159,8 +160,17 @@
   dev:test
   logseq.tasks.dev/test
 
+  dev:run-test-namespaces
+  logseq.tasks.dev/run-test-namespaces
+
+  dev:test-no-worker
+  logseq.tasks.dev/test-no-worker
+
   dev:lint-and-test
   logseq.tasks.dev/lint-and-test
+
+  dev:lint-test-deps
+  logseq.tasks.dev.lint-test-deps/run
 
   dev:e2e-basic-test
   logseq.tasks.dev/e2e-basic-test
@@ -173,8 +183,35 @@
   {:doc "Run e2e rtc extra part2 tests. HTTP server should be available at localhost:3001"
    :task (clojure {:dir "clj-e2e"} "-X:dev-run-rtc-extra-part2-test")}
 
+  dev:db-sync-test
+  {:doc "Run db-sync server unit tests"
+   :task (do (shell {:dir "deps/db-sync"} "clojure -M:cljs compile db-sync-test")
+             (shell {:dir "deps/db-sync"} "node worker/dist/worker-test.js"))}
+
+  dev:db-sync-start
+  {:doc "Start db-sync local server + client watch processes in foreground"
+   :task logseq.tasks.dev.db-sync/start}
+
   dev:gen-malli-kondo-config
   logseq.tasks.dev/gen-malli-kondo-config
+
+  dev:db-worker-node
+  {:doc "Compile and start db-worker-node (pass-through args forwarded to node)"
+   :task (do
+           (shell "clojure" "-M:cljs" "compile" "db-worker-node")
+           (apply shell "node" "./static/db-worker-node.js" *command-line-args*))}
+
+  dev:cli-e2e
+  {:doc "Run shell-first CLI end-to-end tests"
+   :task (apply shell {:shutdown nil} "bb" "-f" "cli-e2e/bb.edn" "test" *command-line-args*)}
+
+  dev:cli-e2e-cleanup
+  {:doc "Run shell-first CLI end-to-end cleanup"
+   :task (apply shell {:shutdown nil} "bb" "-f" "cli-e2e/bb.edn" "cleanup" *command-line-args*)}
+
+  dev:cli-e2e-sync
+  {:doc "Run shell-first CLI sync end-to-end tests"
+   :task (apply shell {:shutdown nil} "bb" "-f" "cli-e2e/bb.edn" "test-sync" *command-line-args*)}
 
   lint:dev
   logseq.tasks.dev.lint/dev
@@ -191,9 +228,6 @@
   lint:ns-docstrings
   logseq.bb-tasks.lint.ns-docstrings/-main
 
-  lint:db-and-file-graphs-separate
-  logseq.tasks.dev.db-and-file-graphs/-main
-
   lint:worker-and-frontend-separate
   logseq.tasks.dev.lint/worker-and-frontend-separate
 
@@ -209,11 +243,17 @@
   lang:missing
   logseq.tasks.lang/list-missing
 
+  lang:pseudo
+  logseq.tasks.lang/list-pseudo
+
+  lang:format-dicts
+  logseq.tasks.lang/format-dicts
+
   lang:validate-translations
   logseq.tasks.lang/validate-translations
 
-  file-sync:integration-tests
-  logseq.tasks.file-sync/integration-tests
+  lang:lint-hardcoded
+  logseq.tasks.lang/lint-hardcoded
 
   ai:check-common-errors
   logseq.tasks.common-errors/check-common-errors}

@@ -6,6 +6,7 @@
 (s/def ::ls-right-sidebar-state map?)
 (s/def ::ls-right-sidebar-width string?)
 (s/def ::ls-left-sidebar-open? boolean?)
+(s/def ::ls-cmdk-last-search map?)
 (s/def :ui/theme string?)
 (s/def :ui/system-theme? boolean?)
 (s/def ::lsp-core-enabled boolean?)
@@ -27,6 +28,10 @@
 (s/def :copy/export-block-text-indent-style string?)
 (s/def :copy/export-block-text-remove-options set?)
 (s/def :copy/export-block-text-other-options map?)
+(s/def ::sync-server-url string?)
+(s/def ::publish-server-url string?)
+(s/def ::ls-mobile-tabs (s/coll-of string? :kind vector?))
+(s/def ::test-site-banner-dismissed boolean?)
 ;; Dynamic keys which aren't as easily validated:
 ;; :ls-pdf-last-page-*
 ;; :ls-js-allowed-*
@@ -45,6 +50,7 @@
    :opt-un [::ls-right-sidebar-state
             ::ls-right-sidebar-width
             ::ls-left-sidebar-open?
+            ::ls-cmdk-last-search
             :ui/theme
             :ui/system-theme?
             :ui/recent-pages
@@ -64,4 +70,8 @@
             :ui/shortcut-tooltip?
             :copy/export-block-text-indent-style
             :copy/export-block-text-remove-options
-            :copy/export-block-text-other-options]))
+            :copy/export-block-text-other-options
+            ::sync-server-url
+            ::publish-server-url
+            ::ls-mobile-tabs
+            ::test-site-banner-dismissed]))

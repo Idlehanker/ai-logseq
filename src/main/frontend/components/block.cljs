@@ -2,15 +2,27 @@
   (:refer-clojure :exclude [range])
   (:require-macros [hiccups.core])
   (:require ["/frontend/utils" :as utils]
+            ["react" :as react-core]
             [cljs-bean.core :as bean]
             [cljs.core.match :refer [match]]
             [clojure.set :as set]
             [clojure.string :as string]
-            [datascript.core :as d]
-            [datascript.impl.entity :as e]
             [dommy.core :as dom]
             [electron.ipc :as ipc]
+            [frontend.components.avatar :as avatar]
+            [frontend.components.block.asset :as block-asset]
+            [frontend.components.block.bottom-properties-layout :as bottom-properties-layout]
+            [frontend.components.block.breadcrumb :as block-breadcrumb]
+            [frontend.components.block.comments :as block-comments]
+            [frontend.components.block.comments-model :as comments-model]
+            [frontend.components.block.drop :as block-drop]
+            [frontend.components.block.image :as block-image]
             [frontend.components.block.macros :as block-macros]
+            [frontend.components.block.reaction :as block-reaction]
+            [frontend.components.block.selection :as block-selection]
+            [frontend.components.block.status-history :as block-status-history]
+            [frontend.components.block.sync-conflict :as block-sync-conflict]
+            [frontend.components.block.video :as block-video]
             [frontend.components.icon :as icon-component]
             [frontend.components.lazy-editor :as lazy-editor]
             [frontend.components.macro :as macro]
@@ -24,15 +36,14 @@
             [frontend.config :as config]
             [frontend.context.i18n :refer [t]]
             [frontend.date :as date]
-            [frontend.db :as db]
-            [frontend.db-mixins :as db-mixins]
             [frontend.db.async :as db-async]
-            [frontend.db.model :as model]
+            [frontend.db.hooks :as db-hooks]
             [frontend.extensions.highlight :as highlight]
             [frontend.extensions.latex :as latex]
             [frontend.extensions.lightbox :as lightbox]
             [frontend.extensions.pdf.assets :as pdf-assets]
             [frontend.extensions.sci :as sci]
+            [frontend.extensions.video :as video]
             [frontend.extensions.video.youtube :as youtube]
             [frontend.extensions.zotero :as zotero]
             [frontend.format.block :as block]
@@ -40,49 +51,51 @@
             [frontend.fs :as fs]
             [frontend.handler.assets :as assets-handler]
             [frontend.handler.block :as block-handler]
+            [frontend.handler.comments :as comments-handler]
             [frontend.handler.db-based.property :as db-property-handler]
             [frontend.handler.dnd :as dnd]
             [frontend.handler.editor :as editor-handler]
+            [frontend.handler.editor.assets :as editor-assets]
+            [frontend.handler.editor.format :as editor-format]
             [frontend.handler.export.common :as export-common-handler]
             [frontend.handler.notification :as notification]
             [frontend.handler.plugin :as plugin-handler]
             [frontend.handler.property :as property-handler]
             [frontend.handler.property.util :as pu]
             [frontend.handler.route :as route-handler]
+            [frontend.handler.search :as search-handler]
             [frontend.handler.ui :as ui-handler]
-            [frontend.mixins :as mixins]
             [frontend.mobile.haptics :as haptics]
             [frontend.mobile.intent :as mobile-intent]
             [frontend.mobile.util :as mobile-util]
-            [frontend.modules.outliner.tree :as tree]
-            [frontend.modules.shortcut.utils :as shortcut-utils]
+            [frontend.rfx :as rfx]
             [frontend.security :as security]
             [frontend.state :as state]
             [frontend.ui :as ui]
             [frontend.util :as util]
-            [frontend.util.clock :as clock]
+            [frontend.util.entity :as entity]
+            [frontend.util.page :as page-util]
             [frontend.util.ref :as ref]
             [frontend.util.text :as text-util]
             [goog.dom :as gdom]
-            [goog.functions :refer [debounce]]
             [goog.object :as gobj]
             [logseq.common.config :as common-config]
             [logseq.common.path :as path]
             [logseq.common.util :as common-util]
             [logseq.common.util.block-ref :as block-ref]
+            [logseq.common.util.macro :as macro-util]
             [logseq.common.util.page-ref :as page-ref]
             [logseq.db :as ldb]
             [logseq.db.common.entity-plus :as entity-plus]
             [logseq.graph-parser.block :as gp-block]
             [logseq.graph-parser.mldoc :as gp-mldoc]
             [logseq.graph-parser.text :as text]
-            [logseq.outliner.property :as outliner-property]
             [logseq.shui.dialog.core :as shui-dialog]
             [logseq.shui.hooks :as hooks]
             [logseq.shui.ui :as shui]
             [medley.core :as medley]
             [promesa.core :as p]
-            [rum.core :as rum]))
+            [io.factorhouse.hsx.core :as hsx]))
 
 ;; local state
 (defonce *dragging?
@@ -94,9 +107,6 @@
 (defonce *drag-to-block
   (atom nil))
 (def *move-to (atom nil))
-
-;; TODO: dynamic
-(defonce max-depth-of-links 5)
 
 ;; TODO:
 ;; add `key`
@@ -133,9 +143,7 @@
   [url]
   (match url
     ["File" s]
-    (-> (string/replace s "file://" "")
-             ;; "file:/Users/ll/Downloads/test.pdf" is a normal org file link
-        (string/replace "file:" ""))
+    (string/replace s "file://" "")
 
     ["Complex" m]
     (let [{:keys [link protocol]} m]
@@ -163,7 +171,7 @@
     (when (seq images)
       (lightbox/preview-images! images))))
 
-(rum/defc resize-image-handles
+(hsx/defc resize-image-handles
   [dx-fn]
   (let [handle-props {}
         add-resizing-class! #(dom/add-class! js/document.documentElement "is-resizing-buf")
@@ -198,14 +206,40 @@
             (on-dimensions (.-naturalWidth img) (.-naturalHeight img))))
     (set! (.-src img) url)))
 
+(defn measure-video! [url on-dimensions]
+  (let [video (js/document.createElement "video")]
+    (set! (.-preload video) "metadata")
+    (set! (.-onloadedmetadata video)
+          (fn []
+            (on-dimensions (.-videoWidth video) (.-videoHeight video))))
+    (set! (.-src video) url)))
+
+(defn- normalize-asset-align
+  [asset-align]
+  (cond
+    (keyword? asset-align) asset-align
+    (string? asset-align) (case asset-align
+                            "left" :left
+                            "center" :center
+                            "right" :right
+                            nil)
+    :else nil))
+
 (defonce *resizing-image? (atom false))
-(rum/defc ^:large-vars/cleanup-todo asset-container
-  [asset-block src title metadata {:keys [breadcrumb? positioned? local? full-text]}]
+
+(hsx/defc ^:large-vars/cleanup-todo asset-container
+  [asset-block src title metadata {:keys [breadcrumb? positioned? local? full-text gallery-view? file-url]}]
   (let [asset-width (:logseq.property.asset/width asset-block)
-        asset-height (:logseq.property.asset/height asset-block)]
+        asset-height (:logseq.property.asset/height asset-block)
+        asset-align (normalize-asset-align (:logseq.property.asset/align asset-block))
+        [load-failed? set-load-failed!] (hooks/use-state false)
+        *prev-src (hooks/use-ref src)]
+    (when (not= (hooks/deref *prev-src) src)
+      (hooks/set-ref! *prev-src src)
+      (set-load-failed! false))
     (hooks/use-effect!
      (fn []
-       (when (:block/uuid asset-block)
+       (when (and (seq src) (:block/uuid asset-block) (not load-failed?))
          (when-not (or asset-width asset-height)
            (measure-image!
             src
@@ -215,38 +249,76 @@
                                                         {:logseq.property.asset/width width
                                                          :logseq.property.asset/height height}))))))
        (fn []))
-     [])
-    (let [*el-ref (rum/use-ref nil)
-          image-src (fs/asset-path-normalize src)
-          src' (if (or (string/starts-with? src "/")
-                       (string/starts-with? src "~"))
+     [src load-failed?])
+    (let [*el-ref (hooks/use-ref nil)
+          image-src (if file-url
+                      (js/window.apis.fileURLToPath file-url)
+                      (when (seq src) (fs/asset-path-normalize src)))
+          file-src? (and (seq image-src)
+                         (or file-url
+                             (and (not (re-find #"(?i)^[a-z][a-z0-9+.-]+:" image-src))
+                                  (not (util/starts-with? src "//")))))
+          src' (if (and (seq src)
+                        (or (string/starts-with? src "/")
+                            (string/starts-with? src "~")))
                  (str "file://" src)
                  src)
-          get-blockid #(some-> (rum/deref *el-ref) (.closest "[blockid]") (.getAttribute "blockid") (uuid))]
+          get-blockid #(some-> (hooks/deref *el-ref) (.closest "[blockid]") (.getAttribute "blockid") (uuid))]
       [:div.asset-container
        {:key "resize-asset-container"
-        :on-pointer-down util/stop
+        :on-pointer-down (fn [e]
+                           (when-not (block-image/asset-fallback-link-event? e)
+                             (util/stop e)))
         :on-click (fn [e]
-                    (util/stop e)
-                    (when (= "IMG" (some-> (.-target e) (.-nodeName)))
-                      (open-lightbox! e)))
+                    (when-not (block-image/asset-fallback-link-event? e)
+                      (util/stop e)
+                      (when (= "IMG" (some-> (.-target e) (.-nodeName)))
+                        (open-lightbox! e))))
         :ref *el-ref}
-       [:img.rounded-sm.relative.fade-in.fade-in-faster
-        (merge
-         {:loading "lazy"
-          :referrerPolicy "no-referrer"
-          :src src'
-          :title title}
-         metadata)]
-       (when (and (not breadcrumb?)
+       (block-image/image-or-fallback
+        {:src src'
+         :title title
+         :gallery-view? gallery-view?
+         :metadata metadata
+         :load-failed? load-failed?
+         :on-error (fn [_]
+                     (when (block-image/remote-image-url? src')
+                       (set-load-failed! true)))})
+       (when (and (not load-failed?)
+                  (not breadcrumb?)
                   (not positioned?))
          [:<>
           (let [handle-copy!
                 (fn [_e]
-                  (-> (util/copy-image-to-clipboard image-src)
-                      (p/then #(notification/show! "Copied!" :success))
-                      (p/catch (fn [error]
-                                 (js/console.error error)))))
+                  ;; Electron renderer cannot fetch file:// URLs; read the
+                  ;; file via IPC and copy the blob directly.
+                  (if (and (util/electron?) file-src?)
+                    (let [ext (some-> (util/get-file-ext image-src) string/lower-case)
+                          ;; Should support all exts in common-config/img-formats
+                          ext->mime {"png" "image/png"
+                                     "jpg" "image/jpeg"
+                                     "jpeg" "image/jpeg"
+                                     "gif" "image/gif"
+                                     "webp" "image/webp"
+                                     "bmp" "image/bmp"
+                                     "svg" "image/svg+xml"
+                                     "ico" "image/x-icon"
+                                     "jxl" "image/jxl"}
+                          mime (get ext->mime ext)]
+                      (if-not mime
+                        (notification/show! (t :asset/copy-image-unsupported-extension (str "." ext)) :warning)
+                        (-> (p/let [binary (fs/read-file-raw nil image-src {})
+                                    blob (js/Blob. (array binary) (clj->js {:type mime}))]
+                              (util/copy-image-blob-to-clipboard blob))
+                            (p/then #(notification/show! (t :notification/copied) :success))
+                            (p/catch (fn [error]
+                                       (js/console.error error)
+                                       (notification/show! (t :asset/missing-file image-src) :warning))))))
+                    (-> (util/copy-image-to-clipboard src')
+                        (p/then #(notification/show! (t :notification/copied) :success))
+                        (p/catch (fn [error]
+                                   (js/console.error error)
+                                   (notification/show! (t :asset/missing-file image-src) :warning))))))
                 handle-delete!
                 (fn [_e]
                   (when-let [block-id (get-blockid)]
@@ -259,11 +331,13 @@
                                 {:default-checked @*local-selected?
                                  :on-checked-change #(reset! *local-selected? %)})
                                (t :asset/physical-delete)])]
-                           {:title (t :asset/confirm-delete (.toLocaleLowerCase (t :text/image)))
-                            :outside-cancel? true})
+                           {:title (t :asset/confirm-delete-image)
+                            :outside-cancel? true
+                            :cancel-label (t :ui/cancel)
+                            :ok-label (t :ui/confirm)})
                           (p/then (fn []
                                     (shui/dialog-close!)
-                                    (editor-handler/delete-asset-of-block!
+                                    (editor-assets/delete-asset-of-block!
                                      {:block-id block-id
                                       :asset-block asset-block
                                       :local? local?
@@ -271,11 +345,22 @@
                                       :repo (state/get-current-repo)
                                       :href src
                                       :title title
-                                      :full-text full-text})))))))]
-            (when asset-block
-              [:.asset-action-bar {:aria-hidden "true"}
+                                      :full-text full-text})))))))
+                handle-set-align!
+                (fn [align]
+                  (when-let [asset-id (:block/uuid asset-block)]
+                    (property-handler/set-block-property! asset-id
+                                                          :logseq.property.asset/align
+                                                          align)))]
+            ;; Inline ![](../img.png) images have no asset entity: still offer
+            ;; Copy/Show file in folder on Electron; Align and Delete need one.
+            (when (or asset-block (and (util/electron?) (seq image-src)))
+              ;; Only stop propagation here: the container's pointerdown
+              ;; handler calls preventDefault, which suppresses the mousedown
+              ;; the menu trigger opens on, so the menu never opened.
+              [:.asset-action-bar {:aria-hidden "true"
+                                   :on-pointer-down (fn [^js e] (.stopPropagation e))}
                (shui/dropdown-menu
-                {:on-pointer-down util/stop}
                 (shui/dropdown-menu-trigger
                  {:as-child true}
                  (shui/button
@@ -284,20 +369,55 @@
                    :class "h-6 w-6"}
                   (shui/tabler-icon "dots-vertical")))
                 (shui/dropdown-menu-content
+                 (when asset-block
+                   (shui/dropdown-menu-sub
+                    (shui/dropdown-menu-sub-trigger
+                     [:span.flex.items-center.gap-1
+                      (ui/icon "layout-align-left") (t :asset/align)])
+                    (shui/dropdown-menu-sub-content
+                     (shui/dropdown-menu-item
+                      {:on-click #(handle-set-align! :left)}
+                      [:span.flex.items-center.gap-2
+                       (ui/icon "layout-align-left")
+                       (t :asset/align-left)
+                       (when (or (nil? asset-align) (= asset-align :left))
+                         (ui/icon "check"))])
+                     (shui/dropdown-menu-item
+                      {:on-click #(handle-set-align! :center)}
+                      [:span.flex.items-center.gap-2
+                       (ui/icon "layout-align-center")
+                       (t :asset/align-center)
+                       (when (= asset-align :center)
+                         (ui/icon "check"))])
+                     (shui/dropdown-menu-item
+                      {:on-click #(handle-set-align! :right)}
+                      [:span.flex.items-center.gap-2
+                       (ui/icon "layout-align-right")
+                       (t :asset/align-right)
+                       (when (= asset-align :right)
+                         (ui/icon "check"))]))))
+
                  (shui/dropdown-menu-item
                   {:on-click handle-copy!}
                   [:span.flex.items-center.gap-1
                    (ui/icon "copy") (t :asset/copy)])
                  (when (util/electron?)
-                   (shui/dropdown-menu-item
-                    {:on-click (fn [e]
-                                 (util/stop e)
-                                 (if local?
-                                   (ipc/ipc "openFileInFolder" image-src)
-                                   (js/window.apis.openExternal image-src)))}
-                    [:span.flex.items-center.gap-1
-                     (ui/icon "folder-pin") (t (if local? :asset/show-in-folder :asset/open-in-browser))]))
-                 (when-not config/publishing?
+                   (let [remote-src? (and image-src (re-find #"(?i)^https?:" image-src))]
+                     (when (or remote-src? file-src?)
+                       (shui/dropdown-menu-item
+                      {:on-click (fn [e]
+                                   (util/stop e)
+                                   (if remote-src?
+                                     (js/window.apis.openExternal image-src)
+                                     (-> (fs/file-exists? image-src)
+                                         (p/then (fn [exists?]
+                                                   (if exists?
+                                                     (ipc/ipc "openFileInFolder" image-src)
+                                                     (notification/show! (t :asset/missing-file image-src) :warning)))))))}
+                      [:span.flex.items-center.gap-1
+                       (ui/icon "folder-pin") (t (if remote-src? :asset/open-in-browser :asset/show-file-in-folder))]))))
+
+                 (when (and asset-block (not config/publishing?))
                    [:<>
                     (shui/dropdown-menu-separator)
                     (shui/dropdown-menu-item
@@ -305,18 +425,21 @@
                      [:span.flex.items-center.gap-1.text-red-700
                       (ui/icon "trash") (t :asset/delete)])])))]))])])))
 
-(rum/defcs ^:large-vars/cleanup-todo resizable-image <
-  (rum/local nil ::size)
-  {:will-unmount (fn [state]
-                   (reset! *resizing-image? false)
-                   state)}
-  [state config title src metadata full-text local?]
+(hsx/defc ^:large-vars/cleanup-todo resizable-image
+  [config title src metadata full-text local?]
+  (hooks/use-effect!
+   (fn []
+     #(reset! *resizing-image? false))
+   [])
   (let [breadcrumb? (:breadcrumb? config)
         positioned? (:property-position config)
         asset-block (:asset-block config)
+        asset-align (normalize-asset-align (:logseq.property.asset/align asset-block))
+        metadata (block-image/effective-image-metadata config asset-block metadata)
         width (:width metadata)
-        *width (get state ::size)
-        width (or @*width width)
+        *width (hooks/use-memo #(atom nil) [])
+        [local-width] (hooks/use-atom *width)
+        width (or local-width width)
         metadata' (assoc metadata :width width)
         resizable? (and (not (mobile-util/native-platform?))
                         (not breadcrumb?)
@@ -325,53 +448,108 @@
                                             {:breadcrumb? breadcrumb?
                                              :positioned? positioned?
                                              :local? local?
-                                             :full-text full-text})]
+                                             :full-text full-text
+                                             :gallery-view? (:gallery-view? config)
+                                             :file-url (:file-url config)})]
     (if (or (:disable-resize? config)
             (:table-view? config)
             (not resizable?))
       asset-container-cp
-      [:div.ls-resize-image.rounded-md
-       asset-container-cp
-       (resize-image-handles
-        (fn [k ^js event]
-          (let [dx (.-dx event)
-                ^js target (.-target event)]
+      [:div.ls-resize-inner.w-full.select-none
+       {:on-double-click (fn [^js e]
+                           (let [^js target (.-target e)
+                                 ^js container (.closest target ".ls-resize-inner")]
+                             (when (or container (= target container))
+                               (when-let [block-uuid (or (:block/uuid config)
+                                                         (some-> config :block :block/uuid))]
+                                 (editor-handler/select-block! block-uuid)))))}
+       [:div.ls-resize-image.rounded-md
+        {:class (case asset-align
+                  :center "align-center"
+                  :right "align-right"
+                  "align-left")}
+        asset-container-cp
+        (resize-image-handles
+         (fn [k ^js event]
+           (let [dx (.-dx event)
+                 ^js target (.-target event)]
 
-            (case k
-              :start
-              (let [c (.closest target ".ls-resize-image")]
-                (reset! *width (.-offsetWidth c))
-                (reset! *resizing-image? true))
-              :move
-              (let [width' (+ @*width dx)]
-                (when (or (> width' 60)
-                          (not (neg? dx)))
-                  (reset! *width width')))
-              :end
-              (let [width' @*width]
-                (when (and width' @*resizing-image?)
-                  (when-let [block-id (or (:block/uuid config)
-                                          (some-> config :block (:block/uuid)))]
-                    (editor-handler/resize-image! config block-id metadata full-text {:width width'})))
-                (reset! *resizing-image? false))))))])))
+             (case k
+               :start
+               (let [c (.closest target ".ls-resize-image")]
+                 (reset! *width (.-offsetWidth c))
+                 (reset! *resizing-image? true))
+               :move
+               (let [width' (+ @*width dx)]
+                 (when (or (> width' 60)
+                           (not (neg? dx)))
+                   (reset! *width width')))
+               :end
+               (let [width' @*width]
+                 (when (and width' @*resizing-image?)
+                   (when-let [block-id (or (:block/uuid config)
+                                           (some-> config :block (:block/uuid)))]
+                     (editor-handler/resize-image! config block-id metadata full-text {:width width'})))
+                 (reset! *resizing-image? false))))))]])))
 
-(rum/defc audio-cp
+(hsx/defc audio-cp
   ([src] (audio-cp src nil))
   ([src ext]
-   ;; Change protocol to allow media fragment uris to play
    (when src
-     (let [src (string/replace-first src common-config/asset-protocol "file://")
+     (let [src (assets-handler/asset-protocol-url->media-url src)
            opts {:controls true
                  :on-touch-start #(util/stop %)}]
        (case ext
          :m4a [:audio opts [:source {:src src :type "audio/mp4"}]]
          [:audio (assoc opts :src src)])))))
 
+(defn- asset-video-style
+  [metadata asset-width asset-height]
+  (let [width (or (:width metadata) asset-width)
+        height (or (:height metadata) asset-height)
+        max-width (min (- (util/get-width) 96) 560)
+        max-height 557]
+    (if (and (number? width) (number? height) (pos? width) (pos? height))
+      (let [width' (min width max-width)
+            height' (* width' (/ height width))
+            [width' height'] (if (> height' max-height)
+                               [(* max-height (/ width height)) max-height]
+                               [width' height'])]
+        {:width width'
+         :height height'})
+      {:max-width max-width})))
+
+(hsx/defc asset-video
+  [config src metadata]
+  (let [asset-block (:asset-block config)
+        asset-width (:logseq.property.asset/width asset-block)
+        asset-height (:logseq.property.asset/height asset-block)
+        metadata (block-image/effective-image-metadata config asset-block metadata)]
+    (hooks/use-effect!
+     (fn []
+       (when (and (seq src) (:block/uuid asset-block))
+         (when-not (or asset-width asset-height)
+           (measure-video!
+            src
+            (fn [width height]
+              (when (and (pos? width)
+                         (pos? height)
+                         (nil? (:logseq.property.asset/width asset-block)))
+                (property-handler/set-block-properties! (:block/uuid asset-block)
+                                                        {:logseq.property.asset/width width
+                                                         :logseq.property.asset/height height}))))))
+       (fn []))
+     [src (:block/uuid asset-block)])
+    [:video.asset-video
+     {:src src
+      :controls true
+      :style (asset-video-style metadata asset-width asset-height)}]))
+
 (defn- open-pdf-file
   [e block href]
   (let [href (if-let [url (:logseq.property.asset/external-url block)]
                (if (string/starts-with? url "zotero://")
-                 (zotero/zotero-full-path (last (string/split url #"/")) (:logseq.property.asset/external-file-name block))
+                 (pdf-assets/get-zotero-local-pdf-path (:logseq.property.asset/external-file-name block) :id (last (string/split url #"/")))
                  url)
                href)]
     (when-let [s (or href (some-> (.-target e) (.-dataset) (.-href)))]
@@ -400,24 +578,30 @@
                          (p/then load$)))))
                (js/console.error _e))))))))
 
-(rum/defcs asset-link < rum/reactive
-  (rum/local nil ::src)
-  [state config title href metadata full_text]
-  (let [src (::src state)
-        ^js js-url (:link-js-url config)
+(hsx/defc asset-link
+  [config title href metadata full_text]
+  (let [src* (hooks/use-memo #(atom nil) [href])
+        [src] (hooks/use-atom src*)
         href (cond-> href
-               (nil? js-url)
-               (config/get-local-asset-absolute-path))]
-    (when (nil? @src)
-      (-> (assets-handler/<make-asset-url href js-url)
-          (p/then (fn [url]
-                    (reset! src (common-util/safe-decode-uri-component url))))
-          (p/catch #(js/console.log "Failed to load asset:" %))))
-    (:image-placeholder config)
-    (if (and (:image-placeholder config) (nil? @src))
-      (:image-placeholder config)
-      (let [ext (keyword (or (util/get-file-ext @src)
-                             (util/get-file-ext href)))
+               (common-config/local-relative-asset? href)
+               (config/get-local-asset-absolute-path))
+        ^js js-url (or (:link-js-url config)
+                       (when (path/protocol-url? href)
+                         (try
+                           (js/URL. href)
+                           (catch :default _ nil))))]
+    (hooks/use-effect!
+     (fn []
+       (when (nil? @src*)
+         (-> (assets-handler/<make-asset-url href js-url)
+             (p/then (fn [url]
+                       (reset! src* (common-util/safe-decode-uri-component url))))
+             (p/catch #(js/console.log "Failed to load asset:" %)))))
+     [href])
+    (if (nil? src)
+      nil
+      (let [asset-block (:asset-block config)
+            ext (block-asset/link-ext src href asset-block)
             repo (state/get-current-repo)
             repo-dir (config/get-repo-dir repo)
             share-fn (fn [event]
@@ -432,47 +616,56 @@
         (cond
           (or (contains? config/audio-formats ext)
               (and (= ext :webm) (string/starts-with? title "Audio-")))
-          (audio-cp @src ext)
+          (audio-cp src ext)
 
           (contains? config/video-formats ext)
-          [:video {:src @src
-                   :controls true}]
+          (asset-video config src metadata)
 
           (contains? (common-config/img-formats) ext)
-          (resizable-image config title @src metadata full_text true)
+          (resizable-image config title src metadata full_text true)
 
           (= ext :pdf)
           [:a.asset-ref.is-pdf
            {:data-href href
-            :data-url @src
+            :data-url src
             :draggable true
             :on-drag-start #(.setData (gobj/get % "dataTransfer") "file" href)
             :on-click (fn [e]
                         (util/stop e)
-                        (open-pdf-file e (:asset-block config) @src))}
+                        (open-pdf-file e (:asset-block config) (or (:file-url config) src)))}
            title]
 
           (util/mobile?)
-          [:a.asset-ref {:href @src
+          [:a.asset-ref {:href src
                          :on-click share-fn}
            title]
 
           util/web-platform?
-          (let [file-name (str (:block/title (:asset-block config)) "." (name ext))]
+          (let [file-name (block-asset/link-file-name asset-block ext)]
             [:a.asset-ref
-             {:href @src
+                     {:href src
               :download file-name}
              file-name])
 
-          (and (util/electron?) (:asset-block config))
-          (let [asset-block (:asset-block config)
-                file-name (str (:block/title asset-block) "." (name ext))]
+          (and (util/electron?) asset-block)
+          (let [file-name (block-asset/link-file-name asset-block ext)]
             [:a.asset-ref
              {:on-click (fn [e]
                           (util/stop e)
                           (let [repo-dir (config/get-repo-dir repo)
-                                file-fpath (path/path-join repo-dir (str "assets/" (:block/uuid asset-block) "." (name ext)))]
-                            (js/window.apis.openPath file-fpath)))}
+                                 ext-url (:logseq.property.asset/external-url asset-block)
+                                 remote-ext-url? (and (not (string/blank? ext-url))
+                                                      (path/protocol-url? ext-url)
+                                                      (not (common-config/local-protocol-asset? ext-url)))
+                                 local-ext-url? (and (not (string/blank? ext-url))
+                                                     (common-config/local-relative-asset? ext-url))
+                                 file-fpath (if local-ext-url?
+                                              ;; Plugin-sourced asset stored under assets/storages/<plugin-id>/...
+                                              (path/path-join repo-dir (string/replace ext-url #"^[./]+" ""))
+                                              (path/path-join repo-dir (str "assets/" (:block/uuid asset-block) (when ext (str "." (name ext))))))]
+                             (if remote-ext-url?
+                               (js/window.apis.openExternal ext-url)
+                               (js/window.apis.openPath file-fpath))))}
              file-name])
 
           :else
@@ -484,17 +677,30 @@
   (let [metadata (if (string/blank? metadata)
                    nil
                    (common-util/safe-read-map-string metadata))
-        title (second (first label))]
+        title (second (first label))
+        file-url (:file-url config)]
     (ui/catch-error
      [:span.warning full_text]
-     (if (common-config/local-relative-asset? href)
+     (if (and (nil? file-url) (common-config/local-relative-asset? href))
        (asset-link config title href metadata full_text)
-       (let [href (cond
-                    (util/starts-with? href "http")
+       (let [local-path? (or (util/starts-with? href "/") (util/starts-with? href "~"))
+             href (cond
+                    file-url
+                    (or (assets-handler/file-url->assets-url file-url) file-url)
+
+                    (util/starts-with? (string/lower-case href) "http")
                     href
 
-                    (or (util/starts-with? href "/") (util/starts-with? href "~"))
+                    ;; Protocol-relative URL (//host/path)
+                    (util/starts-with? href "//")
                     href
+
+                    ;; Absolute and ~ home paths stay root-relative outside
+                    ;; Electron; Electron resolves them to assets:// URLs.
+                    local-path?
+                    (if (util/electron?)
+                      (assets-handler/file-path->assets-url href)
+                      href)
 
                     config/publishing?
                     (subs href 1)
@@ -502,46 +708,51 @@
                     (= "Embed_data" (first url))
                     href
 
-                    :else
-                    (if (assets-handler/check-alias-path? href)
-                      (assets-handler/normalize-asset-resource-url href)
-                      href))]
-         (resizable-image config title href metadata full_text false))))))
+                    (assets-handler/check-alias-path? href)
+                    (assets-handler/normalize-asset-resource-url href)
 
-(def timestamp-to-string export-common-handler/timestamp-to-string)
+                    ;; Graph-relative paths (`../x.png`, `./x.png`, `x.png`)
+                    ;; resolve through the Electron assets protocol.
+                    (util/electron?)
+                    (assets-handler/file-path->assets-url href)
+
+                    :else
+                    href)]
+         [:div.as-plain-image-link
+          (resizable-image config title href metadata full_text false)])))))
 
 (defn timestamp [{:keys [active _date _time _repetition _wday] :as t} kind]
   (let [prefix (case kind
-                 "Scheduled"
+                 :scheduled
                  [:i {:class "fa fa-calendar"
                       :style {:margin-right 3.5}}]
-                 "Deadline"
+                 :deadline
                  [:i {:class "fa fa-calendar-times-o"
                       :style {:margin-right 3.5}}]
-                 "Date"
+                 :date
                  nil
-                 "Closed"
+                 :closed
                  nil
-                 "Started"
+                 :started
                  [:i {:class "fa fa-clock-o"
                       :style {:margin-right 3.5}}]
-                 "Start"
-                 "From: "
-                 "Stop"
-                 "To: "
+                 :start
+                 (t :ui/from)
+                 :stop
+                 (t :ui/to)
                  nil)
-        class (when (= kind "Closed")
+        class (when (= kind :closed)
                 "line-through")]
     [:span.timestamp (cond-> {:active (str active)}
                        class
                        (assoc :class class))
-     prefix (timestamp-to-string t)]))
+     prefix (export-common-handler/timestamp-to-string t)]))
 
 (defn range [{:keys [start stop]} stopped?]
   [:div {:class "timestamp-range"
          :stopped stopped?}
-   (timestamp start "Start")
-   (timestamp stop "Stop")])
+   (timestamp start :start)
+   (timestamp stop :stop)])
 
 (declare map-inline)
 (declare markup-element-cp)
@@ -549,12 +760,48 @@
 
 (declare page-reference)
 
+(defn- heading-value->level
+  [heading level]
+  (cond
+    (and (integer? heading) (<= 1 heading 6)) heading
+    (true? heading) (min (inc (or level 0)) 6)
+    :else nil))
+
+(defn- block-heading-level
+  [block level]
+  (or (when-let [heading-level (:block/heading-level block)]
+        (when (and (integer? heading-level)
+                   (<= 1 heading-level 6))
+          heading-level))
+      (heading-value->level (or (pu/lookup block :logseq.property/heading)
+                                (:block.temp/heading block))
+                            level)))
+
+(defn- heading-icon-size
+  [heading-level]
+  (case heading-level
+    1 28
+    2 24
+    3 20
+    4 16
+    5 13
+    6 12
+    14))
+
+(defn- block-control-icon-size
+  "Tag/node icons in the block control share heading chrome size.
+   Non-heading blocks keep the existing collapsed/expanded sizes."
+  [block config collapsed?]
+  (if-let [heading (block-heading-level block (:level config))]
+    (heading-icon-size heading)
+    (if collapsed? 12 14)))
+
 (defn <open-page-ref
   [config page-entity e page-name contents-page?]
   (when (not (util/right-click? e))
     (p/let [ignore-alias? (:ignore-alias? config)
             source-page (and (not ignore-alias?)
-                             (or (first (:block/_alias page-entity))
+                             (or (db-async/<get-alias-source-page (state/get-current-repo) (:db/id page-entity))
                                  (db-async/<get-block-source (state/get-current-repo) (:db/id page-entity))))
             page (or source-page page-entity)]
       (cond
@@ -568,15 +815,24 @@
         (nil? page)
         (state/pub-event! [:page/create page-name])
 
+        ;; Normal click on a PDF annotation ref opens the PDF at the highlight.
+        ;; Shift-click (sidebar) and meta/ctrl/middle-click still reach the
+        ;; annotation block itself.
+        (and (entity/pdf-annotation? page)
+             (not (or (= (.-button e) 1) (.-metaKey e) (.-ctrlKey e))))
+        (pdf-assets/open-block-ref! page)
+
         (and (fn? (:on-pointer-down config))
              (not (or (= (.-button e) 1) (.-metaKey e) (.-ctrlKey e))))
         ((:on-pointer-down config) e)
 
         :else
-        (let [f (or (:on-redirect-to-page config) route-handler/redirect-to-page!)]
-          (when-not (and (util/mobile?) @block-handler/*swiped?)
-            (f (or (:block/uuid page) (:block/name page))
-               {:ignore-alias? ignore-alias?}))))))
+        (when-not (or (page-util/entity-is-current-page? page)
+                      (page-util/entity-is-current-page? page-entity))
+          (let [f (or (:on-redirect-to-page config) route-handler/redirect-to-page!)]
+            (when-not (and (util/mobile?) @block-handler/*swiped?)
+              (f (or (:block/uuid page) (:block/name page))
+                 {:ignore-alias? ignore-alias?})))))))
   (when (and contents-page?
              (util/mobile?)
              (state/get-left-sidebar-open?))
@@ -584,36 +840,41 @@
 
 (declare block-title)
 
-(rum/defcs ^:large-vars/cleanup-todo page-inner <
-  (rum/local false ::mouse-down?)
+(hsx/defc ^:large-vars/cleanup-todo page-inner
   "The inner div of page reference component
 
    page-name-in-block is the overridable name of the page (legacy)
 
    All page-names are sanitized except page-name-in-block"
-  [state
-   {:keys [contents-page? other-position?
+  [{:keys [contents-page? other-position?
            on-context-menu stop-event-propagation? with-tags? show-unique-title?]
     :or {with-tags? true
          show-unique-title? true}
     :as config}
    page-entity children label]
-  (let [*mouse-down? (::mouse-down? state)
+  (let [*mouse-down? (hooks/use-memo #(atom false) [])
+        [mouse-down?] (hooks/use-atom *mouse-down?)
         tag? (:tag? config)
+        recycled? (ldb/recycled? page-entity)
         page-name (when (:block/title page-entity)
                     (util/page-name-sanity-lc (:block/title page-entity)))
-        untitled? (when page-name
-                    (or (model/untitled-page? (:block/title page-entity))
-                        (and (ldb/page? page-entity) (string/blank? (:block/title page-entity)))))
-        show-icon? (:show-icon? config)]
+        untitled? (and page-name
+                       (entity/page? page-entity)
+                       (or (some? (parse-uuid (:block/title page-entity)))
+                           (string/blank? (:block/title page-entity))))
+        show-icon? (:show-icon? config)
+        icon-size (heading-icon-size (:parent-heading config))]
     [:a.relative
      (cond->
       {:tabIndex "0"
        :class (cond->
                (if tag? "tag" "page-ref")
                 (:property? config) (str " page-property-key block-property")
+                recycled? (str " line-through opacity-70")
                 untitled? (str " opacity-50"))
        :data-ref page-name
+       :data-uuid (some-> (:block/uuid page-entity) str)
+       :title (when recycled? (t :ui/deleted))
        :draggable true
        :on-drag-start (fn [e]
                         (editor-handler/block->data-transfer! page-name e true))
@@ -638,22 +899,23 @@
                               (.preventDefault e)
                               (reset! *mouse-down? true))))
        :on-pointer-up (fn [e]
-                        (when @*mouse-down?
-                          (state/clear-edit!)
+                        (when mouse-down?
+                          (editor-handler/save-current-block-before-navigate!)
                           (when-not (:disable-click? config)
                             (<open-page-ref config page-entity e page-name contents-page?))
                           (reset! *mouse-down? false)))
        :on-key-up (fn [e] (when (and e (= (.-key e) "Enter") (not other-position?))
                             (util/stop e)
-                            (state/clear-edit!)
+                            (editor-handler/save-current-block-before-navigate!)
                             (<open-page-ref config page-entity e page-name contents-page?)))}
        on-context-menu
        (assoc :on-context-menu on-context-menu))
      (when (and show-icon? (not tag?))
-       (let [own-icon (get page-entity (pu/get-pid :logseq.property/icon))
+       (let [own-icon (get page-entity :logseq.property/icon)
              emoji? (and (map? own-icon) (= (:type own-icon) :emoji))]
          (when-let [icon (icon-component/get-node-icon-cp page-entity {:color? true
-                                                                       :not-text-or-page? true})]
+                                                                       :not-text-or-page? true
+                                                                       :size icon-size})]
            [:span {:class (str "icon-emoji-wrap " (when emoji? "as-emoji"))}
             icon])))
 
@@ -664,7 +926,10 @@
             (last child)
             (let [{:keys [content children]} (last child)
                   page-name (subs content 2 (- (count content) 2))]
-              (rum/with-key (page-reference (assoc config :children children) page-name nil) page-name))))
+              ^{:key page-name}
+              [page-reference (assoc config :children children)
+               (or (:block/uuid page-entity) page-name)
+               nil])))
         (cond
           (and label
                (string? label)
@@ -674,9 +939,9 @@
           (coll? label)
           (->elem :span (map-inline config label))
 
-          (ldb/page? page-entity)
+          (entity/page? page-entity)
           (if untitled?
-            (t :untitled)
+            (t :ui/untitled)
             (let [s (util/trim-safe (if show-unique-title?
                                       (block-handler/block-unique-title page-entity {:with-tags? with-tags?})
                                       (:block/title page-entity)))]
@@ -687,7 +952,7 @@
           :else
           (block-title (assoc config :page-ref? true) page-entity {})))]]))
 
-(rum/defc popup-preview-impl
+(hsx/defc popup-preview-impl
   [children {:keys [*timer *timer1 visible? set-visible! render *el-popup]}]
   (let [*el-trigger (hooks/use-ref nil)]
     (hooks/use-effect!
@@ -736,54 +1001,61 @@
                                               (js/setTimeout #(set-visible! false) 300))))))}
      children]))
 
-(rum/defc page-preview-trigger
+(hsx/defc page-preview-content
+  [{:keys [sidebar? *el-popup *timer1 set-visible!]} source-uuid]
+  (let [[ready? set-ready!] (hooks/use-state false)]
+    (hooks/use-effect!
+     (fn []
+       (let [el-popup (hooks/deref *el-popup)
+             focus! #(js/setTimeout (fn [] (.focus el-popup)))]
+         (set-ready! true)
+         (focus!)
+         (fn [] (set-visible! false))))
+     [])
+    [:div.tippy-wrapper.as-page
+     {:ref *el-popup
+      :tab-index -1
+      :style {:width 600
+              :text-align "left"
+              :font-weight 500
+              :padding-bottom 64}
+      :on-mouse-enter (fn []
+                        (when-let [timer1 (hooks/deref *timer1)]
+                          (js/clearTimeout timer1)))
+      :on-mouse-leave (fn []
+                        (when (ui/last-shui-preview-popup?)
+                          (hooks/set-ref! *timer1
+                                          (js/setTimeout #(set-visible! false) 500))))}
+     (when-let [page-cp (and ready? (state/get-page-blocks-cp))]
+       (page-cp {:repo (state/get-current-repo)
+                 :page-name (str source-uuid)
+                 :sidebar? sidebar?
+                 :scroll-container (some-> (hooks/deref *el-popup) (.closest ".ls-preview-popup"))
+                 :preview? true}))]))
+
+(hsx/defc page-preview-trigger
   [{:keys [children sidebar? open? manual?] :as config} page-entity]
   (let [*timer (hooks/use-ref nil)                          ;; show
         *timer1 (hooks/use-ref nil)                         ;; hide
         *el-popup (hooks/use-ref nil)
         *el-wrap (hooks/use-ref nil)
-        [in-popup? set-in-popup!] (rum/use-state nil)
-        [visible? set-visible!] (rum/use-state nil)
+        [in-popup? set-in-popup!] (hooks/use-state nil)
+        [visible? set-visible!] (hooks/use-state nil)
         ;; set-visible! (fn debug-visible [v] (js/console.warn "debug: visible" v) (set-visible! v))
-        _  #_:clj-kondo/ignore (rum/defc preview-render []
-                                 (let [[ready? set-ready!] (rum/use-state false)]
-
-                                   (hooks/use-effect!
-                                    (fn []
-                                      (let [el-popup (hooks/deref *el-popup)
-                                            focus! #(js/setTimeout (fn [] (.focus el-popup)))]
-                                        (set-ready! true)
-                                        (focus!)
-                                        (fn [] (set-visible! false))))
-                                    [])
-
-                                   (when-let [source (or (db/get-alias-source-page (state/get-current-repo) (:db/id page-entity))
-                                                         page-entity)]
-                                     [:div.tippy-wrapper.as-page
-                                      {:ref *el-popup
-                                       :tab-index -1
-                                       :style {:width 600
-                                               :text-align "left"
-                                               :font-weight 500
-                                               :padding-bottom 64}
-                                       :on-mouse-enter (fn []
-                                                         (when-let [timer1 (hooks/deref *timer1)]
-                                                           (js/clearTimeout timer1)))
-                                       :on-mouse-leave (fn []
-                                                         ;; check the top popup whether is the preview popup
-                                                         (when (ui/last-shui-preview-popup?)
-                                                           (hooks/set-ref! *timer1
-                                                                           (js/setTimeout #(set-visible! false) 500))))}
-                                      (when-let [page-cp (and ready? (state/get-page-blocks-cp))]
-                                        (page-cp {:repo (state/get-current-repo)
-                                                  :page-name (str (:block/uuid source))
-                                                  :sidebar? sidebar?
-                                                  :scroll-container (some-> (hooks/deref *el-popup) (.closest ".ls-preview-popup"))
-                                                  :preview? true}))])))]
+        _  #_:clj-kondo/ignore (hsx/defc preview-render []
+                                 (when-let [source-uuid
+                                            (db-hooks/use-resource
+                                             [:page-preview-source (:block/uuid page-entity)])]
+                                   (page-preview-content
+                                    {:sidebar? sidebar?
+                                     :*el-popup *el-popup
+                                     :*timer1 *timer1
+                                     :set-visible! set-visible!}
+                                    source-uuid)))]
 
     (hooks/use-effect!
      (fn []
-       (if (some-> (hooks/deref *el-wrap) (.closest "[data-radix-popper-content-wrapper]"))
+      (if (some-> (hooks/deref *el-wrap) (.closest ".ui__popover-content, .ui__dropdown-menu-content, .ui__context-menu-content"))
          (set-in-popup! true)
          (set-in-popup! false)))
      [])
@@ -808,58 +1080,32 @@
   ([config format v]
    (when (string? v)
      (let [inline-list (gp-mldoc/inline->edn v (mldoc/get-default-config format))]
-       [:div.inline.mr-1 (map-inline config inline-list)]))))
+       [:div.inline
+        (when (get config :add-margin? true) {:class "mr-1"})
+        (map-inline config inline-list)]))))
 
-(defn- <get-block
-  [block-id]
-  (db-async/<get-block (state/get-current-repo) block-id
-                       {:children? false
-                        :skip-refresh? true}))
-
-(rum/defcs page-cp-inner < db-mixins/query rum/reactive
-  {:init (fn [state]
-           (let [args (:rum/args state)
-                 [config page] args
-                 *result (atom nil)
-                 page-id-or-name (or (:db/id page)
-                                     (:block/uuid page)
-                                     (when-let [s (:block/name page)]
-                                       (string/trim s)))
-                 page-entity (if (e/entity? page) page (db/get-page page-id-or-name))]
-             (cond
-               page-entity
-               (reset! *result page-entity)
-               (or (:skip-async-load? config) (:table-view? config))
-               (reset! *result page)
-               :else
-               (p/let [result (<get-block page-id-or-name)]
-                 (reset! *result result)))
-
-             (assoc state :*entity *result)))}
+(hsx/defc page-cp-inner
   "Component for a page. `page` argument contains :block/name which can be (un)sanitized page name.
                             Keys for `config`:
                             - `:preview?`: Is this component under preview mode? (If true, `page-preview-trigger` won't be registered to this `page-cp`)"
-  [state {:keys [label children preview? disable-preview? show-non-exists-page? tag? _skip-async-load?] :as config} page]
-  (let [entity' (rum/react (:*entity state))
-        entity (or (db/sub-block (:db/id entity')) entity')
-        config (assoc config :block entity)]
+  [{:keys [label children preview? disable-preview? show-non-exists-page? tag?] :as config} page]
+  (let [config (assoc config :block page)]
     (cond
-      entity
-      (let [page-name (some-> (:block/title entity) util/page-name-sanity-lc)
-            inner (page-inner config entity children label)
-            modal? (shui-dialog/has-modal?)]
+      (:block/title page)
+      (let [page-name (some-> (:block/title page) util/page-name-sanity-lc)
+            inner (page-inner config page children label)
+            dialog? (shui-dialog/has-dialog?)]
         (if (and (not (util/mobile?))
                  (not= page-name (:id config))
                  (not (false? preview?))
                  (not disable-preview?)
-                 (not modal?))
-          (page-preview-trigger (assoc config :children inner) entity)
+                 (not dialog?))
+          (page-preview-trigger (assoc config :children inner) page)
           inner))
 
       (and (:block/name page) show-non-exists-page?)
       (page-inner config (merge
-                          {:block/title (or (:block/title page)
-                                            (:block/name page))
+                          {:block/title (:block/name page)
                            :block/name (:block/name page)}
                           page) children label)
 
@@ -875,13 +1121,27 @@
       :else
       nil)))
 
-(rum/defc page-cp
-  [config page]
-  (let [id (or (:db/id page) (:block/uuid page) (:block/name page))]
-    (rum/with-key (page-cp-inner config page)
-      (str id))))
+(hsx/defc subscribed-page-cp
+  [config page-uuid]
+  (when-let [page (db-hooks/use-block page-uuid)]
+    (page-cp-inner config page)))
 
-(rum/defc asset-reference
+(hsx/defc page-cp
+  [config page]
+  (let [page-uuid (if (uuid? page) page (:block/uuid page))
+        page-name (:block/name page)]
+    ^{:key (str (or page-uuid page-name))}
+    (if (and page-uuid
+             (not (and (:skip-async-load? config)
+                       (or (:block/title page)
+                           (true? (:block.temp/first-window-preview? page))))))
+      [subscribed-page-cp config page-uuid]
+      [page-cp-inner config (if (map? page)
+                              page
+                              {:block/uuid page-uuid
+                               :block/name page-name})])))
+
+(hsx/defc asset-reference
   [config title path]
   (let [repo (state/get-current-repo)
         real-path-url (cond
@@ -907,35 +1167,71 @@
      (cond
        ;; https://en.wikipedia.org/wiki/HTML5_video
        (contains? config/video-formats (keyword ext-name))
-       [:video {:src real-path-url
-                :controls true}]
+       (asset-video config real-path-url nil)
 
        :else
        [:a.asset-ref {:target "_blank" :href real-path-url}
         title-or-path])]))
 
-(rum/defcs asset-cp < rum/reactive
-  (rum/local nil ::file-exists?)
-  {:will-mount (fn [state]
-                 (let [block (last (:rum/args state))
-                       asset-type (:logseq.property.asset/type block)
-                       external-url? (not (string/blank? (:logseq.property.asset/external-url block)))
-                       path (path/path-join common-config/local-assets-dir (str (:block/uuid block) "." asset-type))]
-                   (p/let [result (if (or external-url? config/publishing?)
-                                                        ;; publishing doesn't have window.pfs defined
-                                    true
-                                    (fs/file-exists? (config/get-repo-dir (state/get-current-repo)) path))]
-                     (reset! (::file-exists? state) result))
-                   state))}
-  [state config block]
+(defn- maybe-request-asset-download!
+  [file-exists? requested? block]
+  (let [repo (state/get-current-repo)
+        asset-file-write-finish (state/get-state :assets/asset-file-write-finish)
+        asset-file-write-finished? (get-in asset-file-write-finish [repo (str (:block/uuid block))])
+        file-ready? (or file-exists? asset-file-write-finished?)]
+    (when (and (true? @requested?) file-ready?)
+      (reset! requested? false))
+    (when (and (not @requested?)
+               (assets-handler/maybe-request-remote-asset-download! repo block file-ready?))
+      (reset! requested? true))))
+
+(defn- retry-missing-asset-upload!
+  [repo block file-exists?*]
+  (let [asset-rpath (block-asset/asset-relative-path block)]
+    (p/let [exists? (fs/file-exists? (config/get-repo-dir repo) asset-rpath)]
+      (reset! file-exists?* exists?)
+      (when exists?
+        (state/<invoke-db-worker :thread-api/db-sync-retry-asset-upload repo)))))
+
+(hsx/defc missing-asset-file
+  [block on-reload]
+  (let [asset-rpath (block-asset/asset-relative-path block)]
+    [:div.asset-missing-file.warning.flex.items-center.gap-2.text-sm
+     (ui/icon "alert-triangle" {:size 16})
+     [:span.flex-1 (t :asset/missing-file asset-rpath)]
+     (shui/button
+      {:variant :outline
+       :size :sm
+       :on-click on-reload}
+      (ui/icon "refresh" {:size 14})
+      (t :asset/reload-file))]))
+
+(hsx/defc asset-cp
+  [config block]
   (let [asset-type (:logseq.property.asset/type block)
-        file (str (:block/uuid block) "." asset-type)
-        file-exists? @(::file-exists? state)
+        file (block-asset/asset-file-name block)
+        file-exists?* (hooks/use-memo #(atom nil) [(:block/uuid block) asset-type])
+        requested?* (hooks/use-memo #(atom false) [(:block/uuid block)])
+        [file-exists?] (hooks/use-atom file-exists?*)
         repo (state/get-current-repo)
-        asset-file-write-finished? (state/sub :assets/asset-file-write-finish
-                                              {:path-in-sub-atom [repo (str (:block/uuid block))]})
-        asset-type (:logseq.property.asset/type block)
+        asset-file-write-finished? (rfx/use-sub [:assets/asset-file-write-finish repo (str (:block/uuid block))])
+        file-ready? (or file-exists? asset-file-write-finished?)
+        progress-entry (rfx/use-sub [:rtc/asset-upload-download-progress repo (str (:block/uuid block))])
+        {:keys [direction loaded total]} progress-entry
+        in-progress? (and (number? loaded) (number? total) (pos? total) (not= loaded total))
+        percent (when in-progress?
+                  (int (* 100 (/ loaded total))))
+        label (case direction
+                :upload (t :asset/uploading)
+                :download (t :asset/downloading)
+                (t :asset/syncing))
+        progress-view (when in-progress?
+                        [:div.asset-transfer-progress
+                         [:div.asset-transfer-progress-label (str label " " percent "%")]
+                         [:div.asset-transfer-progress-bar
+                          [:span {:style {:width (str percent "%")}}]]])
         image? (contains? (common-config/img-formats) (keyword asset-type))
+        gallery-image? (and (:gallery-view? config) image?)
         width (get-in block [:logseq.property.asset/resize-metadata :width])
         asset-width (:logseq.property.asset/width block)
         asset-height (:logseq.property.asset/height block)
@@ -950,31 +1246,164 @@
                             {:height (/ width aspect-ratio)}))))
         img-placeholder (when image?
                           [:div.img-placeholder.asset-container
-                           {:style img-metadata}])]
-    (cond
-      (or file-exists? asset-file-write-finished?)
-      (asset-link (assoc config
-                         :asset-block block
-                         :image-placeholder img-placeholder)
-                  (:block/title block)
-                  (path/path-join (str "../" common-config/local-assets-dir) file)
-                  img-metadata
-                  nil)
-      image?
-      img-placeholder)))
+                           {:style img-metadata}])
+        ;; When external-url is set, use it as the render path so
+        ;; plugin-sandboxed assets (./assets/storages/<plugin-id>/...)
+        ;; resolve correctly; <make-asset-url handles both remote URLs
+        ;; and graph-root-relative paths.
+        href (or (:logseq.property.asset/external-url block)
+                 (path/path-join (str "../" common-config/local-assets-dir) file))
+        _ (hooks/use-effect!
+           (fn []
+             (let [external-url? (not (string/blank? (:logseq.property.asset/external-url block)))
+                   path (path/path-join common-config/local-assets-dir file)]
+               (p/let [result (if (or external-url? config/publishing?)
+                                ;; publishing doesn't have window.pfs defined
+                                true
+                                (fs/file-exists? (config/get-repo-dir (state/get-current-repo)) path))]
+                 (reset! file-exists?* result))))
+           [file])
+        _ (hooks/use-effect!
+           #(maybe-request-asset-download! file-exists? requested?* block))
+        content (cond
+                  (or file-ready? gallery-image?)
+                  (asset-link (cond-> (assoc config :asset-block block)
+                                (not gallery-image?)
+                                (assoc :image-placeholder img-placeholder))
+                              (:block/title block)
+                              href
+                              img-metadata
+                              nil)
+                  (and (not gallery-image?)
+                       (block-asset/show-missing-file-warning? block file-exists?))
+                  (missing-asset-file
+                   block
+                   #(retry-missing-asset-upload! repo block file-exists?*))
+                  (block-asset/show-image-placeholder? block file-ready? gallery-image?)
+                  img-placeholder)]
+    (if progress-view
+      [:div.asset-transfer-shell
+       (or content
+           [:div.asset-transfer-placeholder (t :asset/transfer-placeholder label)])
+       progress-view]
+      content)))
 
-(defn- img-audio-video?
+(defn- block-tagged-with?
+  [block tag-ident]
+  (some (fn [tag]
+          (= tag-ident (:db/ident tag)))
+        (:block/tags block)))
+
+(defn- task-block?
   [block]
-  (let [asset-type (some-> (:logseq.property.asset/type block) keyword)]
-    (or (contains? (common-config/img-formats) asset-type)
-        (contains? config/audio-formats asset-type)
-        (contains? config/video-formats asset-type))))
+  (or (block-tagged-with? block :logseq.class/Task)
+      (:logseq.property/status block)
+      (:logseq.property/priority block)))
+
+(defn- query-block?
+  [block]
+  (or (block-tagged-with? block :logseq.class/Query)
+      (:logseq.property/query block)))
+
+(defn- cards-block?
+  [block]
+  (block-tagged-with? block :logseq.class/Cards))
 
 (declare block-positioned-properties)
 
-(rum/defc page-reference < rum/reactive db-mixins/query
+(defn- page-reference-content
+  [{:keys [html-export? nested-link? show-brackets? id] :as config*}
+   uuid-or-title label block]
+  (let [config (update config* :ref-set (fn [refs]
+                                          (let [block-uuid (:block/uuid (:block config*))]
+                                            (if (nil? refs)
+                                              #{block-uuid}
+                                              (conj refs block-uuid uuid-or-title)))))
+        show-brackets? (if (some? show-brackets?) show-brackets? (state/show-brackets?))
+        contents-page? (= "contents" (string/lower-case (str id)))
+        config' (assoc config
+                       :label (mldoc/plain->text label)
+                       :contents-page? contents-page?
+                       :show-icon? true?
+                       :with-tags? false)
+        asset? (some? (:logseq.property.asset/type block))
+        brackets? (and (or show-brackets? nested-link?)
+                       (not html-export?)
+                       (not contents-page?))]
+    (when-not (and (:db/id block) (= (:db/id block) (:db/id (:block config))))
+      (cond
+        asset?
+        (asset-cp config block)
+
+        (and (string? uuid-or-title) (string/ends-with? uuid-or-title ".excalidraw"))
+        [:div.draw {:on-click (fn [e]
+                                (.stopPropagation e))}
+         [:div.warning (t :block/excalidraw-no-longer-supported)]]
+
+        :else
+        (let [blank-title? (string/blank? (:block/title block))]
+          [:span.page-reference
+           {:data-ref (str uuid-or-title)}
+           (when (and brackets? (not blank-title?))
+             [:span.text-gray-500.bracket page-ref/left-brackets])
+           (when (task-block? block)
+             [:div.inline-block
+              {:style {:margin-right 1
+                       :margin-top -2
+                       :vertical-align "middle"}
+               :on-pointer-down (fn [e]
+                                  (util/stop e))}
+              (block-positioned-properties config block :block-left)])
+           (if block
+             (page-cp-inner config' block)
+             (page-cp config' (if (uuid? uuid-or-title)
+                                {:block/uuid uuid-or-title}
+                                {:block/name uuid-or-title})))
+           (when (and brackets? (not blank-title?))
+             [:span.text-gray-500.bracket page-ref/right-brackets])])))))
+
+(hsx/defc broken-page-reference
+  "Render a [[uuid]] ref whose entity doesn't exist."
+  [_config uuid-or-title]
+  [:a.page-ref.broken
+   {:title (t :block/ref-not-exist)
+    :on-click (fn [e]
+                (util/stop e)
+                (notification/show! (t :block/ref-not-exist) :warning))}
+   (str "[[" uuid-or-title "]]")])
+
+(hsx/defc subscribed-page-reference
+  [config uuid-or-title label page-uuid fallback-block]
+  (let [{:keys [status value error]} (db-hooks/use-block-projection-snapshot page-uuid identity)]
+    (case status
+      :error (throw error)
+      :missing (broken-page-reference config uuid-or-title)
+      (page-reference-content config uuid-or-title label (or value fallback-block)))))
+
+(defn referenced-block
+  [block uuid-or-title]
+  (let [lookup-name (when (string? uuid-or-title)
+                      (string/lower-case (string/trim uuid-or-title)))]
+    (some (fn [reference]
+            (when (or (= uuid-or-title (:block/uuid reference))
+                      (and lookup-name
+                           (or (= lookup-name (:block/name reference))
+                               (= lookup-name
+                                  (some-> (:block/title reference)
+                                          string/lower-case)))))
+              reference))
+          (:block/refs block))))
+
+(hsx/defc looked-up-page-reference
+  [config uuid-or-title label]
+  (let [page-uuid (db-hooks/use-resource [:page-identity uuid-or-title])]
+    (if page-uuid
+      (subscribed-page-reference config uuid-or-title label page-uuid nil)
+      (page-reference-content config uuid-or-title label nil))))
+
+(hsx/defc page-reference
   "Component for page reference"
-  [{:keys [html-export? nested-link? show-brackets? id] :as config*} uuid-or-title* label]
+  [config uuid-or-title* label]
   (when uuid-or-title*
     (let [uuid-or-title (if (string? uuid-or-title*)
                           (let [str-id (string/trim uuid-or-title*)]
@@ -982,58 +1411,15 @@
                               (parse-uuid str-id)
                               str-id))
                           uuid-or-title*)
-          self-reference? (when (set? (:ref-set config*))
-                            (contains? (:ref-set config*) uuid-or-title))]
+          reference (referenced-block (:block config) uuid-or-title)
+          page-uuid (or (when (uuid? uuid-or-title) uuid-or-title)
+                        (:block/uuid reference))
+          self-reference? (when (set? (:ref-set config))
+                            (contains? (:ref-set config) uuid-or-title))]
       (when-not self-reference?
-        (let [config (update config* :ref-set (fn [s]
-                                                (let [bid (:block/uuid (:block config*))]
-                                                  (if (nil? s)
-                                                    #{bid}
-                                                    (conj s bid uuid-or-title)))))
-              show-brackets? (if (some? show-brackets?) show-brackets? (state/show-brackets?))
-              contents-page? (= "contents" (string/lower-case (str id)))
-              block* (db/get-page uuid-or-title)
-              block (or (some-> (:db/id block*) db/sub-block) block*)
-              config' (assoc config
-                             :label (mldoc/plain->text label)
-                             :contents-page? contents-page?
-                             :show-icon? true?
-                             :with-tags? false)
-              asset? (some? (:logseq.property.asset/type block))
-              brackets? (and (or show-brackets? nested-link?)
-                             (not html-export?)
-                             (not contents-page?))]
-          (when-not (and (:db/id block) (= (:db/id block) (:db/id (:block config))))
-            (cond
-              (and asset? (img-audio-video? block))
-              (asset-cp config block)
-
-              (and (string? uuid-or-title) (string/ends-with? uuid-or-title ".excalidraw"))
-              [:div.draw {:on-click (fn [e]
-                                      (.stopPropagation e))}
-               [:div.warning "Excalidraw is no longer supported by default, we plan to support it through plugins."]]
-
-              :else
-              (let [blank-title? (string/blank? (:block/title block))]
-                [:span.page-reference
-                 {:data-ref (str uuid-or-title)}
-                 (when (and brackets? (not blank-title?))
-                   [:span.text-gray-500.bracket page-ref/left-brackets])
-                 (when (or (ldb/class-instance? (db/entity :logseq.class/Task) block)
-                           (:logseq.property/status block)
-                           (:logseq.property/priority block))
-                   [:div.inline-block
-                    {:style {:margin-right 1
-                             :margin-top -2
-                             :vertical-align "middle"}
-                     :on-pointer-down (fn [e]
-                                        (util/stop e))}
-                    (block-positioned-properties config block :block-left)])
-                 (page-cp config' (if (uuid? uuid-or-title)
-                                    {:block/uuid uuid-or-title}
-                                    {:block/name uuid-or-title}))
-                 (when (and brackets? (not blank-title?))
-                   [:span.text-gray-500.bracket page-ref/right-brackets])]))))))))
+        (if page-uuid
+          (subscribed-page-reference config uuid-or-title label page-uuid reference)
+          (looked-up-page-reference config uuid-or-title label))))))
 
 (defn- latex-environment-content
   [name option content]
@@ -1062,75 +1448,64 @@
     (util/format "{{%s}}" name)))
 
 (declare block-content)
-(declare breadcrumb)
 
-(rum/defc block-reference
+(hsx/defc block-reference
   [config id label]
   (let [block-id (and id (if (uuid? id) id (parse-uuid id)))
-        [_block set-block!] (hooks/use-state (db/entity [:block/uuid block-id]))
         self-reference? (when (set? (:ref-set config))
-                          (contains? (:ref-set config) block-id))]
-    (hooks/use-effect!
-     (fn []
-       (p/let [block (db-async/<get-block (state/get-current-repo)
-                                          block-id
-                                          {:children? false
-                                           :skip-refresh? true})]
-         (set-block! block)))
-     [])
+                         (contains? (:ref-set config) block-id))]
     (when-not self-reference?
       (page-reference config block-id label))))
 
 (defn- render-macro
   [config name arguments macro-content format]
-  [:div.macro {:data-macro-name name}
+  (into
+   [:div.macro]
+   (let [attributes {:data-macro-name name}]
+     (if macro-content
+       (let [ast (->> (mldoc/->edn macro-content (gp-mldoc/default-config format))
+                      (map first))
+             paragraph? (and (= 1 (count ast))
+                             (= "Paragraph" (ffirst ast)))]
+         (if (and (not paragraph?)
+                  (mldoc/block-with-title? (ffirst ast)))
+           [attributes
+            (markup-elements-cp (assoc config :block/format format) ast)]
+           [(assoc attributes :class "inline")
+            (inline-text {:add-margin? false} format macro-content)]))
+       [attributes
+        [:span.warning {:title (t :block.macro/unsupported-name name)}
+         (macro->text name arguments)]]))))
 
-   (if macro-content
-     (let [ast (->> (mldoc/->edn macro-content format)
-                    (map first))
-           paragraph? (and (= 1 (count ast))
-                           (= "Paragraph" (ffirst ast)))]
-       (if (and (not paragraph?)
-                (mldoc/block-with-title? (ffirst ast)))
-         (markup-elements-cp (assoc config :block/format format) ast)
-         (inline-text config format macro-content)))
-     [:span.warning {:title (str "Unsupported macro name: " name)}
-      (macro->text name arguments)])])
-
-(rum/defc nested-link < rum/reactive
+(hsx/defc nested-link
   [config html-export? link]
-  (let [show-brackets? (state/show-brackets?)
+  (let [show-brackets? (not (false? (:ui/show-brackets?
+                                     (state/config-for-repo (rfx/use-sub [:config])
+                                                            (state/get-current-repo)))))
         {:keys [content children]} link]
     [:span.page-reference.nested
      (when (and show-brackets?
                 (not html-export?)
                 (not (= (:id config) "contents")))
        [:span.text-gray-500 page-ref/left-brackets])
-     (let [page-name (subs content 2 (- (count content) 2))]
-       (page-cp (assoc config
-                       :children children
-                       :nested-link? true) {:block/name page-name}))
+     (let [page-name (subs content 2 (- (count content) 2))
+           page-uuid (when-not (string/blank? page-name)
+                       (db-hooks/use-resource [:page-identity page-name]))]
+       (if page-uuid
+         (page-cp (assoc config :nested-link? true)
+                  {:block/uuid page-uuid})
+         (page-cp (assoc config
+                         :children children
+                         :nested-link? true) {:block/name page-name})))
      (when (and show-brackets?
                 (not html-export?)
                 (not (= (:id config) "contents")))
        [:span.text-gray-500 page-ref/right-brackets])]))
 
 (defn- show-link?
-  [config metadata s full-text]
-  (let [media-formats (set (map name config/media-formats))
-        metadata-show (:show (common-util/safe-read-map-string metadata))
-        format (get-in config [:block :block/format] :markdown)]
+  [s full-text]
+  (let [media-formats (set (map name config/media-formats))]
     (or
-     (and
-      (= :org format)
-      (or
-       (and
-        (nil? metadata-show)
-        (or
-         (common-config/local-relative-asset? s)
-         (text-util/media-link? media-formats s)))
-       (true? (boolean metadata-show))))
-
      ;; markdown
      (string/starts-with? (string/triml full-text) "!")
 
@@ -1149,7 +1524,20 @@
         (join (config/get-repo-dir (state/get-current-repo))
               (config/get-local-asset-absolute-path path)))))
 
-(rum/defc audio-link
+(defn- file-link-path->open-path
+  [file-path]
+  (let [file-path (path/file-url-or-path->path file-path)
+        file-path (if (and util/win32?
+                           (string? file-path)
+                           (re-find #"^/[A-Za-z]:(?:[/\\]|$)" file-path))
+                    (subs file-path 1)
+                    file-path)]
+    (if (or (path/absolute? file-path)
+            (path/protocol-url? file-path))
+      file-path
+      (relative-assets-path->absolute-path file-path))))
+
+(hsx/defc audio-link
   [config url href _label metadata full_text]
   (if (common-config/local-relative-asset? href)
     (asset-link config nil href metadata full_text)
@@ -1186,11 +1574,20 @@
       :else
       (asset-reference config label s))))
 
+(defn- hashtag-search-tag-page-name
+  [s]
+  (when (and (not (string/blank? s))
+                     (= \# (first s)))
+    (text/page-ref-un-brackets! (subs s 1))))
+
 (defn- search-link-cp
   [config url s label title metadata full_text]
   (cond
     (string/blank? s)
-    [:span.warning {:title "Invalid link"} full_text]
+    [:span.warning {:title (t :block/invalid-link)} full_text]
+
+    (hashtag-search-tag-page-name s)
+    (page-reference config (hashtag-search-tag-page-name s) label)
 
     (= \# (first s))
     (->elem :a {:on-click #(route-handler/jump-to-anchor! (mldoc/anchorLink (subs s 1)))} (subs s 1))
@@ -1213,19 +1610,20 @@
                 :target "_blank"}
             (map-inline config label))
 
-    (show-link? config metadata s full_text)
+    (show-link? s full_text)
     (media-link config url s label metadata full_text)
 
     (util/electron?)
     (let [path (cond
                  (string/starts-with? s "file://")
-                 (string/replace s "file://" "")
+                 s
 
                  (string/starts-with? s "/")
                  s
 
                  :else
-                 (relative-assets-path->absolute-path s))]
+                 (relative-assets-path->absolute-path s))
+          path (file-link-path->open-path path)]
       (->elem
        :a
        (cond->
@@ -1244,27 +1642,13 @@
   (let [{:keys [url label title metadata full_text]} link]
     (match url
       ["Block_ref" id]
-      (let [label* (if (seq (mldoc/plain->text label)) label nil)
-            {:keys [link-depth]} config
-            link-depth (or link-depth 0)]
-        (if (> link-depth max-depth-of-links)
-          [:p.warning.text-sm "Block ref nesting is too deep"]
-          (block-reference (assoc config
-                                  :reference? true
-                                  :link-depth (inc link-depth)
-                                  :block/uuid id)
-                           id label*)))
+      (str block-ref/left-parens id block-ref/right-parens)
 
       ["Page_ref" page]
-      (let [format (get-in config [:block :block/format] :markdown)]
-        (if (and (= format :org)
-                 (show-link? config nil page page)
-                 (not (contains? #{"pdf" "mp4" "ogg" "webm"} (util/get-file-ext page))))
-          (image-link config url page nil metadata full_text)
-          (let [label* (if (seq (mldoc/plain->text label)) label nil)]
-            (if (and (string? page) (string/blank? page))
-              [:span (ref/->page-ref page)]
-              (page-reference config page label*)))))
+      (let [label* (if (seq (mldoc/plain->text label)) label nil)]
+        (if (and (string? page) (string/blank? page))
+          [:span (ref/->page-ref page)]
+          (page-reference config page label*)))
 
       ["Embed_data" src]
       (image-link config url src nil metadata full_text)
@@ -1274,31 +1658,25 @@
 
       :else
       (let [href (string-of-url url)
-            [protocol path] (or (and (= "Complex" (first url)) [(:protocol (second url)) (:link (second url))])
-                                (and (= "File" (first url)) ["file" (second url)]))
+            [protocol link-path] (or (and (= "Complex" (first url)) [(:protocol (second url)) (:link (second url))])
+                                     (and (= "File" (first url)) ["file" (second url)]))
+            file-link? (= "file" (some-> protocol string/lower-case))
+            file-url (when file-link?
+                       (if (= "Complex" (first url))
+                         (str protocol "://" link-path)
+                         (when (re-find #"(?i)^file:" link-path) link-path)))
             config (cond-> config
                      (not (string/blank? protocol))
                      (assoc :link-js-url (try (js/URL. href)
                                               (catch :default _ nil))))]
         (cond
-          (and (= (get-in config [:block :block/format] :markdown) :org)
-               (= "Complex" protocol)
-               (= (string/lower-case (:protocol path)) "id")
-               (string? (:link path))
-               (util/uuid-string? (:link path)))       ; org mode id
-          (let [id (uuid (:link path))
-                block (db/entity [:block/uuid id])]
-            (if (:block/pre-block? block)
-              (let [page (:block/page block)]
-                (page-reference config (:block/name page) label))
-              (block-reference config (:link path) label)))
-
-          (= protocol "file")
-          (if (show-link? config metadata href full_text)
-            (media-link config url href label metadata full_text)
-            (let [href* (if (util/electron?)
-                          (relative-assets-path->absolute-path href)
-                          href)]
+          file-link?
+          (if (show-link? href full_text)
+            (media-link (cond-> config
+                          (and file-url (util/electron?))
+                          (assoc :file-url file-url))
+                        url href label metadata full_text)
+            (let [href* (or file-url href)]
               [:div.flex.flex-row.items-center
                (ui/icon "file" {:class "opacity-50"})
                (->elem
@@ -1306,15 +1684,15 @@
                 (cond-> (if (util/electron?)
                           {:on-click (fn [e]
                                        (util/stop e)
-                                       (js/window.apis.openPath path))
+                                       (js/window.apis.openPath (or file-url (file-link-path->open-path href))))
                            :data-href href*}
-                          {:href (path/path-join "file://" href*)
+                          {:href (or file-url (path/path-join "file://" href))
                            :data-href href*
                            :target "_blank"})
                   title (assoc :title title))
                 (map-inline config label))]))
 
-          (show-link? config metadata href full_text)
+          (show-link? href full_text)
           (media-link config url href label metadata full_text)
 
           :else
@@ -1342,138 +1720,257 @@
           :map-inline map-inline
           :inline inline}))
 
-(rum/defc macro-function-cp < rum/reactive
+(hsx/defc macro-function-fallback-cp
+  [arguments]
+  [:span.warning
+   (util/format "{{function %s}}" (first arguments))])
+
+(hsx/defc macro-function-result-cp
+  [query-result arguments]
+  (or (some-> query-result
+              (block-macros/function-macro arguments)
+              block-macros/function-result->hiccup)
+      (macro-function-fallback-cp arguments)))
+
+(hsx/defc macro-function-cp
   [config arguments]
-  (or
-   (some-> (:query-result config) rum/react (block-macros/function-macro arguments))
-   [:span.warning
-    (util/format "{{function %s}}" (first arguments))]))
+  (let [fallback* (hooks/use-memo #(atom nil) [])
+        query-result* (or (:query-result config) fallback*)
+        [query-result] (hooks/use-atom query-result*)]
+    (ui/catch-error
+     (macro-function-fallback-cp arguments)
+     (macro-function-result-cp query-result arguments))))
 
-(defn- macro-vimeo-cp
-  [_config arguments]
-  (when-let [url (first arguments)]
-    (when-let [vimeo-id (nth (util/safe-re-find text-util/vimeo-regex url) 5)]
-      (when-not (string/blank? vimeo-id)
-        (let [width (min (- (util/get-width) 96)
-                         560)
-              height (int (* width (/ 315 560)))]
-          [:iframe
-           {:allow-full-screen "allowfullscreen"
-            :allow
-            "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope"
-            :frame-border "0"
-            :src (str "https://player.vimeo.com/video/" vimeo-id)
-            :height height
-            :width width}])))))
+(def ^:private default-video-embed-width 560)
+(def ^:private min-video-embed-width 160)
 
-(defn- macro-bilibili-cp
-  [_config arguments]
-  (when-let [url (first arguments)]
-    (when-let [id (cond
-                    (<= (count url) 15) url
-                    :else
-                    (nth (util/safe-re-find text-util/bilibili-regex url) 5))]
-      (when-not (string/blank? id)
-        (let [width (min (- (util/get-width) 96)
-                         560)
-              height (int (* width (/ 360 560)))]
-          [:iframe
-           {:allowfullscreen true
-            :framespacing "0"
-            :frameborder "no"
-            :border "0"
-            :scrolling "no"
-            :src (str "https://player.bilibili.com/player.html?bvid=" id "&high_quality=1")
-            :width width
-            :height (max 500 height)}])))))
+(defn- video-embed-parent-width
+  [*shell-ref]
+  (some-> (hooks/deref *shell-ref)
+          (.-parentElement)
+          (.-clientWidth)))
+
+(defn- clamp-video-embed-width
+  [width max-width]
+  (let [max-width (or max-width default-video-embed-width)
+        upper-bound (max min-video-embed-width max-width)]
+    (-> width
+        js/Math.round
+        (max min-video-embed-width)
+        (min upper-bound))))
+
+(hsx/defc video-resize-handle
+  [{:keys [width *shell-ref set-width! on-width-change!]}]
+  (let [*drag (hooks/use-ref nil)]
+    (hooks/use-effect!
+     (fn []
+       #(dom/remove-class! js/document.documentElement "is-resizing-video"))
+     [])
+    [:div.video-embed-resize-handle
+     {:role "separator"
+      :aria-orientation "vertical"
+      :on-double-click (fn [e]
+                         (util/stop e)
+                         (hooks/set-ref! *drag nil)
+                         (set-width! default-video-embed-width)
+                         (when on-width-change!
+                           (on-width-change! nil e)))
+      :on-pointer-down (fn [^js e]
+                         (util/stop e)
+                         (.preventDefault e)
+                         (some-> (.-currentTarget e)
+                                 (.setPointerCapture (.-pointerId e)))
+                         (dom/add-class! js/document.documentElement "is-resizing-video")
+                         (hooks/set-ref! *drag {:pointer-id (.-pointerId e)
+                                                :start-x (.-clientX e)
+                                                :start-width width}))
+      :on-pointer-move (fn [^js e]
+                         (when-let [{:keys [pointer-id start-x start-width]} (hooks/deref *drag)]
+                           (when (= pointer-id (.-pointerId e))
+                             (let [dx (- (.-clientX e) start-x)
+                                   width' (clamp-video-embed-width
+                                           (+ start-width dx)
+                                           (video-embed-parent-width *shell-ref))]
+                               (hooks/set-ref! *drag (assoc (hooks/deref *drag)
+                                                            :current-width width'))
+                               (set-width! width')))))
+      :on-pointer-up (fn [^js e]
+                       (when (= (:pointer-id (hooks/deref *drag)) (.-pointerId e))
+                         (when-let [current-width (:current-width (hooks/deref *drag))]
+                           (when on-width-change!
+                             (on-width-change! current-width e)))
+                         (hooks/set-ref! *drag nil)
+                         (dom/remove-class! js/document.documentElement "is-resizing-video")
+                         (let [target (.-currentTarget e)
+                               pointer-id (.-pointerId e)]
+                           (when (and target
+                                      (.hasPointerCapture target pointer-id))
+                             (.releasePointerCapture target pointer-id)))))
+      :on-pointer-cancel (fn [^js e]
+                           (when (= (:pointer-id (hooks/deref *drag)) (.-pointerId e))
+                             (hooks/set-ref! *drag nil)
+                             (dom/remove-class! js/document.documentElement "is-resizing-video")))}]))
+
+(hsx/defc video-embed-cp
+  [{:keys [render id src start aspect-ratio width on-width-change!] :as _embed}]
+  (let [embed-width width
+        [local-width set-local-width!] (hooks/use-state nil)
+        *shell-ref (hooks/use-ref nil)
+        resizable? (not (mobile-util/native-platform?))
+        max-width (or (video-embed-parent-width *shell-ref)
+                    (max 0 (- (util/get-width) 96)))
+        width (clamp-video-embed-width
+                (or local-width embed-width default-video-embed-width)
+                max-width)
+        [ratio-width ratio-height] (or aspect-ratio [16 9])
+        frame-style {:width width
+                     :aspect-ratio (str ratio-width " / " ratio-height)}]
+    (hooks/use-layout-effect!
+     (fn []
+       (set-local-width! nil))
+     [embed-width])
+    (when-let [iframe
+               (case render
+                 :youtube-player
+                 (let [opts (cond-> {:iframe-only? true}
+                              (seq start)
+                              (assoc :start start))]
+                   [youtube/youtube-video id opts])
+
+                 :iframe
+                 [:iframe
+                  {:allow-full-screen true
+                   :allow "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope"
+                   :framespacing "0"
+                   :frame-border "no"
+                   :border "0"
+                   :scrolling "no"
+                   :src src}]
+
+                 nil)]
+      [:div.video-embed-shell
+       {:ref *shell-ref}
+       [:div.video-embed-frame
+        {:style frame-style}
+        iframe]
+       (when resizable?
+         (video-resize-handle {:width width
+                               :*shell-ref *shell-ref
+                               :set-width! set-local-width!
+                               :on-width-change! on-width-change!}))])))
+
+(defn- video-macro-dom-occurrence
+  [event name arguments]
+  (let [target (.-target event)
+        current (some-> target (.closest ".video-embed-block"))
+        block-node (or (some-> current (.closest ".ls-block"))
+                       (some-> current (.closest "[blockid]")))
+        nodes (some-> block-node (.querySelectorAll ".video-embed-block"))
+        url-or-id (first arguments)]
+    (some->> nodes
+             array-seq
+             (filter (fn [node]
+                       (and (= name (.getAttribute node "data-video-macro-name"))
+                            (= url-or-id (.getAttribute node "data-video-macro-id")))))
+             (keep-indexed (fn [idx node]
+                             (when (= current node) idx)))
+             first)))
+
+(defn- editing-block-input
+  [block]
+  (when (= (:block/uuid block)
+           (:block/uuid (state/get-edit-block)))
+    (some-> (state/get-edit-input-id)
+            gdom/getElement)))
+
+(defn- remap-video-edit-position
+  [content content' position]
+  (when (number? position)
+    (let [change-start (count (take-while true? (map = content content')))
+          length-delta (- (count content') (count content))]
+      (if (<= position change-start)
+        position
+        (max change-start (+ position length-delta))))))
+
+(defn- save-video-macro-width!
+  [config name arguments width event]
+  (when-let [block (:block config)]
+    (let [input (editing-block-input block)
+          content (or (some-> input .-value)
+                      (:block/title block))
+          selection-start (some-> input .-selectionStart)
+          selection-end (some-> input .-selectionEnd)
+          selection-direction (some-> input .-selectionDirection)
+          occurrence (or (video-macro-dom-occurrence event name arguments) 0)
+          content' (block-video/update-video-macro-width-in-content
+                    content
+                    {:name name
+                     :arguments arguments
+                     :occurrence occurrence}
+                    width)]
+      (when (and (seq content)
+                 (not= content content'))
+        (when input
+          (let [selection-start' (remap-video-edit-position content content' selection-start)
+                selection-end' (remap-video-edit-position content content' selection-end)]
+            (state/set-edit-content! (.-id input) content')
+            (when (and selection-start' selection-end')
+              (.setSelectionRange input selection-start' selection-end' selection-direction))))
+        (editor-handler/save-block-if-changed! block content')))))
 
 (defn- macro-video-cp
-  [_config arguments]
-  (if-let [url (first arguments)]
-    (if (common-util/url? url)
-      (let [results (text-util/get-matched-video url)
-            src (match results
-                  [_ _ _ (:or "youtube.com" "youtu.be" "y2u.be") _ id _]
-                  (if (= (count id) 11) ["youtube-player" id] url)
-
-                  [_ _ _ "youtube-nocookie.com" _ id _]
-                  (str "https://www.youtube-nocookie.com/embed/" id)
-
-                  [_ _ _ "loom.com" _ id _]
-                  (str "https://www.loom.com/embed/" id)
-
-                  [_ _ _ (_ :guard #(string/ends-with? % "vimeo.com")) _ id _]
-                  (str "https://player.vimeo.com/video/" id)
-
-                  [_ _ _ "bilibili.com" _ id & query]
-                  (str "https://player.bilibili.com/player.html?bvid=" id "&high_quality=1&autoplay=0"
-                       (when-let [page (second query)]
-                         (str "&page=" page)))
-
-                  :else
-                  url)]
-        (if (and (coll? src)
-                 (= (first src) "youtube-player"))
-          (let [t (re-find #"&t=(\d+)" url)
-                opts (when (seq t)
-                       {:start (nth t 1)})]
-            (youtube/youtube-video (last src) opts))
-          (when src
-            (let [width (min (- (util/get-width) 96) 560)
-                  height (int (* width (/ (if (string/includes? src "player.bilibili.com")
-                                            360 315)
-                                          560)))]
-              [:iframe
-               {:allow-full-screen true
-                :allow "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope"
-                :framespacing "0"
-                :frame-border "no"
-                :border "0"
-                :scrolling "no"
-                :src src
-                :width width
-                :height height}]))))
-      [:span.warning.mr-1 {:title "Invalid URL"}
-       (macro->text "video" arguments)])
-    [:span.warning.mr-1 {:title "Empty URL"}
-     (macro->text "video" arguments)]))
+  ([config name arguments]
+   (macro-video-cp config name arguments nil))
+  ([config name arguments provider-hint]
+   (if-let [url-or-id (first arguments)]
+     (if (or provider-hint (common-util/url? url-or-id))
+       (let [width (block-video/video-width arguments)]
+         (some-> (video/matched-video-embed url-or-id provider-hint)
+                 (cond-> width
+                   (assoc :width width)
+                   true
+                   (assoc :on-width-change!
+                          (fn [width event]
+                            (save-video-macro-width! config name arguments width event))))
+                 video-embed-cp))
+       [:span.warning.mr-1 {:title (t :block/invalid-url)}
+        (macro->text "video" arguments)])
+     (when-not provider-hint
+       [:span.warning.mr-1 {:title (t :block/empty-url)}
+        (macro->text "video" arguments)]))))
 
 (defn- macro-else-cp
   [name config arguments]
   (let [macro-content (or
                        (get (state/get-macros) name)
                        (get (state/get-macros) (keyword name)))
+        macro-content (if (and (seq arguments) macro-content)
+                        (macro-util/macro-subs macro-content arguments)
+                        macro-content)
         format (get-in config [:block :block/format] :markdown)]
     (render-macro config name arguments macro-content format)))
 
 (defn- macro-cp
   [config options]
   (let [{:keys [name arguments]} options
-        arguments (if (and
-                       (>= (count arguments) 2)
-                       (and (string/starts-with? (first arguments) page-ref/left-brackets)
-                            (string/ends-with? (last arguments) page-ref/right-brackets))) ; page reference
+        arguments (if (and (>= (count arguments) 2)
+                           (string/starts-with? (first arguments) page-ref/left-brackets)
+                           (string/ends-with? (last arguments) page-ref/right-brackets)) ; page reference
                     (let [title (string/join ", " arguments)]
                       [title])
                     arguments)]
     (cond
       (= name "query")
-      [:div.warning "{{query}} is deprecated. Use '/Query' command instead."]
+      [:div.warning (t :block.macro/query-deprecated)]
 
       (= name "function")
       (macro-function-cp config arguments)
 
       (= name "namespace")
-      [:div.warning (str "{{namespace}} is deprecated. Use the " common-config/library-page-name " feature instead.")]
+      [:div.warning (t :block.macro/namespace-deprecated (t :library/title))]
 
       (= name "youtube")
-      (when-let [url (first arguments)]
-        (when-let [youtube-id (cond
-                                (== 11 (count url)) url
-                                :else
-                                (nth (util/safe-re-find text-util/youtube-regex url) 5))]
-          (when-not (string/blank? youtube-id)
-            (youtube/youtube-video youtube-id nil))))
+      (macro-video-cp config name arguments :youtube)
 
       (= name "youtube-timestamp")
       (when-let [timestamp' (first arguments)]
@@ -1490,14 +1987,14 @@
         [:span.ml-1 (zotero/zotero-linked-file path)])
 
       (= name "vimeo")
-      (macro-vimeo-cp config arguments)
+      (macro-video-cp config name arguments :vimeo)
 
       ;; TODO: support fullscreen mode, maybe we need a fullscreen dialog?
       (= name "bilibili")
-      (macro-bilibili-cp config arguments)
+      (macro-video-cp config name arguments :bilibili)
 
       (= name "video")
-      (macro-video-cp config arguments)
+      (macro-video-cp config name arguments)
 
       (contains? #{"tweet" "twitter"} name)
       (when-let [url (first arguments)]
@@ -1511,7 +2008,7 @@
               (ui/tweet-embed id)))))
 
       (= name "embed")
-      [:div.warning "{{embed}} is deprecated. Use '/Node embed' command instead."]
+      [:div.warning (t :block.macro/embed-deprecated)]
 
       (= name "renderer")
       (when config/lsp-enabled?
@@ -1538,17 +2035,38 @@
   [s]
   (let [result (common-util/safe-read-string s)
         result' (if (seq result) result
-                    [:div.warning {:title "Invalid hiccup"}
+                    [:div.warning {:title (t :block/invalid-hiccup)}
                      s])]
     (-> result'
         (hiccups.core/html)
         (security/sanitize-html))))
 
+(defn- highlight-query-text
+  [content query]
+  (if (and (string? content)
+           (not (string/blank? query))
+           (string/includes? (string/lower-case content)
+                             (string/lower-case query)))
+    (search-handler/highlight-exact-query content query)
+    content))
+
+(defn- preserve-heading-whitespace
+  [config s]
+  (if (and (:parent-heading config)
+           (string? s)
+           (string/blank? s))
+    [:span.whitespace-pre-wrap s]
+    s))
+
 (defn ^:large-vars/cleanup-todo inline
   [{:keys [html-export?] :as config} item]
   (match item
-    [(:or "Plain" "Spaces") s]
-    s
+    ["Plain" s]
+    (preserve-heading-whitespace
+     config
+     (highlight-query-text s (:highlight-query config)))
+    ["Spaces" s]
+    (preserve-heading-whitespace config s)
 
     ["Superscript" l]
     (->elem :sup (map-inline config l))
@@ -1559,7 +2077,7 @@
     (when-let [s (gp-block/get-tag item)]
       (let [s (text/page-ref-un-brackets! s)]
         (if (common-util/uuid-string? s)
-          (page-cp (assoc config :tag? true) {:block/name s})
+          (page-cp (assoc config :tag? true) {:block/uuid (uuid s)})
           [:span (str "#" s)])))
 
     ["Emphasis" [[kind] data]]
@@ -1601,7 +2119,7 @@
 
     ["Inline_Hiccup" s]                                ;; String to hiccup
     (ui/catch-error
-     [:div.warning {:title "Invalid hiccup"} s]
+    [:div.warning {:title (t :block/invalid-hiccup)} s]
      [:span {:dangerouslySetInnerHTML
              {:__html (hiccup->html s)}}])
 
@@ -1616,15 +2134,15 @@
     ["Timestamp" [(:or "Scheduled" "Deadline") _timestamp]]
     nil
     ["Timestamp" ["Date" t]]
-    (timestamp t "Date")
+    (timestamp t :date)
     ["Timestamp" ["Closed" t]]
-    (timestamp t "Closed")
+    (timestamp t :closed)
     ["Timestamp" ["Range" t]]
     (range t false)
     ["Timestamp" ["Clock" ["Stopped" t]]]
     (range t true)
     ["Timestamp" ["Clock" ["Started" t]]]
-    (timestamp t "Started")
+    (timestamp t :started)
 
     ["Cookie" ["Percent" n]]
     [:span {:class "cookie-percent"}
@@ -1647,7 +2165,14 @@
 
     :else ""))
 
-(rum/defc block-child
+(defn- video-inline-segments-cp
+  [config items]
+  (block-video/video-inline-segments-cp
+   #(inline config %)
+   #(map-inline config %)
+   items))
+
+(hsx/defc block-child
   [block]
   block)
 
@@ -1661,8 +2186,8 @@
         selected? (contains? selected block-id)
         block-uuid (:db/id block)]
     (when-not selected?
-      (util/clear-selection!)
-      (editor-handler/highlight-block! block-uuid))
+      (state/clear-selection!)
+      (editor-format/highlight-block! block-uuid))
     (editor-handler/block->data-transfer! block-uuid event false)
 
     (.setData (gobj/get event "dataTransfer")
@@ -1674,9 +2199,6 @@
 (defn- bullet-on-click
   [e block uuid {:keys [on-redirect-to-page]}]
   (cond
-    (pu/shape-block? block)
-    (route-handler/redirect-to-page! (get-in block [:block/page :block/uuid]) {:block-id uuid})
-
     (gobj/get e "shiftKey")
     (do
       (state/sidebar-add-block!
@@ -1690,71 +2212,283 @@
       (-> (or on-redirect-to-page route-handler/redirect-to-page!)
           (apply [(str uuid)])))))
 
-(declare block-list)
-(rum/defc block-children < rum/reactive
-  [config block children collapsed?]
+(declare plain-block-list)
+
+;; Measured heights of mounted children subtrees, keyed by
+;; [container-id parent-uuid]. Feeds the placeholders rendered for subtrees
+;; that haven't mounted yet, keeping scroll geometry approximately stable.
+(defonce ^:private *lazy-children-heights (atom {}))
+
+(def ^:private lazy-children-margin 1200)
+
+(def ^:private lazy-children-row-height 32)
+
+(defn- estimate-children-height
+  "Rough rendered height of an unmounted subtree: a fixed row height per
+   descendant, counting nested children through already-loaded children
+   slots."
+  [child-uuids depth]
+  (reduce (fn [height uuid]
+            (+ height lazy-children-row-height
+               (if (< depth 8)
+                 (if-let [nested (db-hooks/peek-children uuid)]
+                   (estimate-children-height nested (inc depth))
+                   0)
+                 0)))
+          0
+          child-uuids))
+
+(defn- near-block-viewport?
+  [^js el]
+  (when el
+    (let [rect (.getBoundingClientRect el)
+          viewport-height (or (.-innerHeight js/window)
+                              (some-> js/document .-documentElement .-clientHeight))]
+      (and (< (.-top rect) (+ viewport-height lazy-children-margin))
+           (> (.-bottom rect) (- lazy-children-margin))))))
+
+(hsx/defc lazy-block-children
+  "Mounts a block's children rows only once the subtree approaches the viewport.
+   Offscreen subtrees render an estimated-height placeholder instead, so
+   revisiting a long scrolled page doesn't synchronously mount thousands of
+   rows."
+  [config' block child-uuids collapsed? render-children]
+  (let [*ref (hooks/use-ref nil)
+        height-key [(state/resolve-container-id (:container-id config'))
+                    (:block/uuid block)]
+        forced? (rfx/use-sub [:ui/anchor-mount (:block/uuid block)])
+        ;; Lazy mounting only applies inside the standalone page outliner;
+        ;; embedded containers mount children eagerly.
+        [near? set-near!] (hooks/use-state (not (:virtualize? config')))]
+    (hooks/use-layout-effect!
+     (fn []
+       (when-not near?
+         (cond
+           forced?
+           (set-near! true)
+
+           (nil? (hooks/deref *ref))
+           (set-near! true)
+
+           (near-block-viewport? (hooks/deref *ref))
+           (set-near! true)
+
+           (exists? js/IntersectionObserver)
+           (let [el (hooks/deref *ref)
+                 observer (js/IntersectionObserver.
+                           (fn [^js entries]
+                             (when (some #(.-isIntersecting %) (array-seq entries))
+                               (set-near! true)))
+                           #js {:rootMargin (str lazy-children-margin "px 0px")})]
+             (.observe observer el)
+             #(.disconnect observer))
+
+           :else
+           (set-near! true))))
+     [near? forced?])
+    (hooks/use-effect!
+     (fn []
+       (when (and near? (exists? js/ResizeObserver))
+         (if-let [el (hooks/deref *ref)]
+           (let [observer (js/ResizeObserver.
+                           (fn [^js entries]
+                             (when-let [height (some-> entries (aget 0) .-contentRect .-height)]
+                               (when (pos? height)
+                                 (swap! *lazy-children-heights assoc height-key height)))))]
+             (.observe observer el)
+             #(.disconnect observer))
+           nil)))
+     [near? height-key])
+    [:div.block-children.w-full
+     {:ref *ref
+      :style (cond-> {}
+               collapsed? (assoc :display "none")
+               (not near?) (assoc :min-height
+                                  (str (or (get @*lazy-children-heights height-key)
+                                           (estimate-children-height child-uuids 0))
+                                       "px")))}
+     (when near?
+       [render-children config' child-uuids])]))
+
+(hsx/defc block-children
+  [config block child-uuids collapsed? render-children]
   (let [ref? (:ref? config)
         query? (:custom-query? config)
-        library? (:library? config)
-        children (when (coll? children)
-                   (let [ref-matched-children-ids (:ref-matched-children-ids config)]
-                     (cond->> (remove nil? children)
-                       ref-matched-children-ids
-                              ;; Block children will not be rendered if the filters do not match them
-                       (filter (fn [b] (ref-matched-children-ids (:db/id b))))
-                       library?
-                       (filter (fn [b] (and (ldb/page? b) (not (or (ldb/class? b) (ldb/property? b)))))))))]
-    (when (and (coll? children)
-               (seq children)
+        child-uuids (vec child-uuids)]
+    (when (and (seq child-uuids)
                (not collapsed?))
       [:div.block-children-container.flex
        [:div.block-children-left-border
         {:on-click (fn [_]
                      (editor-handler/toggle-open-block-children! (:block/uuid block)))}]
-       [:div.block-children.w-full {:style {:display (if collapsed? "none" "")}}
-        (let [config' (cond-> (dissoc config :breadcrumb-show? :embed-parent)
-                        (or ref? query?)
-                        (assoc :ref-query-child? true)
-                        true
-                        (assoc :block-children? true)
-                        (integer? (:block-level config))
-                        (update :block-level inc))]
-          (block-list config' children))]])))
+       (let [config' (cond-> (dissoc config :breadcrumb-show? :embed-parent)
+                       (or ref? query?)
+                       (assoc :ref-query-child? true)
+                       (integer? (:block-level config))
+                       (update :block-level inc))]
+         [lazy-block-children config' block child-uuids collapsed? render-children])])))
+
+(hsx/defc library-child-uuids
+  [child-uuids then]
+  (let [blocks (db-hooks/use-blocks (vec child-uuids))]
+    (then (if (nil? blocks)
+            []
+            (entity/library-outline-child-uuids blocks)))))
+
+(defn with-library-child-uuids
+  "Library shows nested pages only; other pages keep every child."
+  [config child-uuids then]
+  (if (:library? config)
+    (library-child-uuids child-uuids then)
+    (then child-uuids)))
 
 (defn- block-content-empty?
   [block]
   (string/blank? (:block/title block)))
 
-(rum/defcs ^:large-vars/cleanup-todo block-control < rum/reactive
-  (rum/local false ::dragging?)
-  [state config block {:keys [uuid block-id collapsed? *control-show? edit? selected? top? bottom?]}]
-  (let [*bullet-dragging? (::dragging? state)
-        doc-mode? (state/sub :document/mode?)
-        control-show? (util/react *control-show?)
+(defn- element-in-viewport?
+  [^js el]
+  (when el
+    (let [rect (.getBoundingClientRect el)
+          viewport-height (or (.-innerHeight js/window)
+                              (some-> js/document .-documentElement .-clientHeight))
+          viewport-width (or (.-innerWidth js/window)
+                             (some-> js/document .-documentElement .-clientWidth))]
+      (and (< (.-top rect) viewport-height)
+           (> (.-bottom rect) 0)
+           (< (.-left rect) viewport-width)
+           (> (.-right rect) 0)))))
+
+(defn- comments-area-in-viewport?
+  [comments-area]
+  (some-> (:block/uuid comments-area)
+          (str)
+          ((fn [uuid] (gdom/getElement (str "ls-block-" uuid))))
+          element-in-viewport?))
+
+(defn- selected-inline-comment-thread-uuid
+  [inline-thread target-block-uuid]
+  (when (= (:target-block-uuid inline-thread) (str target-block-uuid))
+    (some-> (:comments-area-uuid inline-thread) uuid)))
+
+(defn- open-comment-thread!
+  [target-block-uuid comments-area]
+  (case (comments-model/comment-thread-click-action (comments-area-in-viewport? comments-area))
+    :focus-comments-area
+    (do
+      (state/set-state! :comments/inline-thread nil)
+      (comments-handler/reveal-comments-area! comments-area {:focus-editor? true}))
+
+    :show-inline-comments
+    (do
+      (comments-handler/expand-comments-area! comments-area)
+      (state/set-state! :comments/inline-thread
+                        (comments-model/next-inline-comment-thread
+                         (state/get-state :comments/inline-thread)
+                         target-block-uuid
+                         (:block/uuid comments-area))))))
+
+(hsx/defc subscribed-comment-thread
+  [thread-uuid render-fn]
+  (let [comment-thread (db-hooks/use-block thread-uuid)]
+    (when comment-thread
+      (render-fn comment-thread))))
+
+(hsx/defc subscribed-comment-area
+  [config thread-uuid *hide-block-refs? *show-query? renderers opts]
+  (let [comment-thread (db-hooks/use-block thread-uuid)
+        comment-uuids (db-hooks/use-children thread-uuid)]
+    (when comment-thread
+      (block-comments/comments-area-view
+       config
+       comment-thread
+       comment-uuids
+       false
+       *hide-block-refs?
+       *show-query?
+       renderers
+       opts))))
+
+(hsx/defc block-comment-thread-button
+  [block-uuid]
+  (let [thread-uuids (db-hooks/use-resource [:block-comment-threads block-uuid])]
+    (when-let [thread-uuid (first thread-uuids)]
+      (subscribed-comment-thread
+       thread-uuid
+       (fn [comment-thread]
+         (shui/button
+          {:variant :ghost
+           :size :icon
+           :class "ls-block-comment-thread-button"
+           :title (t :block.comments/label)
+           :aria-label (t :block.comments/label)
+           :on-pointer-down util/stop
+           :on-click (fn [e]
+                       (util/stop e)
+                       (open-comment-thread! block-uuid comment-thread))}
+          (shui/tabler-icon "message-circle" {:size 15})))))))
+
+(defn- editing-user-avatar
+  [{:user/keys [name uuid]}]
+  (let [user-name (or name uuid)]
+    (when (avatar/initials user-name)
+      [:span.block-editing-avatar-wrap
+       (avatar/user-avatar
+        {:class "block-editing-avatar w-4 h-4 flex-none"
+         :title user-name
+         :name user-name
+         :uuid uuid
+         :fallback-props {:style {:font-size 9}}})])))
+
+(defn- block-control-with-icon?
+  "Replace the bullet with a node icon. In Library, pages only show their own
+   icon or a tag icon — the default page icon stays a bullet."
+  [block config icon link?]
+  (and (some? icon)
+       (not (:hide-block-icon? config))
+       (or (and (entity/page? block)
+                (not (:library? config)))
+           (:logseq.property/icon block)
+           link?
+           (some :logseq.property/icon (:block/tags block))
+           (= "pdf" (:logseq.property.asset/type block)))))
+
+(hsx/defc ^:large-vars/cleanup-todo block-control
+  [config block {:keys [uuid block-id collapsed? has-children? *control-show? edit? selected? top? bottom?]}]
+  (let [*bullet-dragging? (hooks/use-memo #(atom false) [])
+        doc-mode? (rfx/use-sub [:document/mode?])
+        [control-show?] (hooks/use-atom *control-show?)
+        editing-user (rfx/use-sub [:rtc/editing-users-by-block (str uuid)])
         ref? (:ref? config)
+        container-id (:container-id config)
         empty-content? (block-content-empty? block)
-        fold-button-right? (state/enable-fold-button-right?)
+        fold-button-right? (state/use-enable-fold-button-right?)
         own-number-list? (:own-order-number-list? config)
         order-list? (boolean own-number-list?)
         order-list-idx (:own-order-list-index config)
         page-title? (:page-title? config)
-        collapsable? (editor-handler/collapsable? uuid {:semantic? true
-                                                        :ignore-children? page-title?})
+        collapsable-page-title? (or page-title? (:collapsable-page-title? config))
+        collapsable? (and (not (entity/leaf-property-value? block))
+                          (editor-handler/collapsable? uuid {:semantic? true
+                                                            :block block
+                                                            :ignore-children? page-title?
+                                                            :page-title? collapsable-page-title?}))
         link? (boolean (:original-block config))
-        icon-size (if collapsed? 12 14)
+        heading (block-heading-level block (:level config))
+        icon-size (block-control-icon-size block config collapsed?)
         icon (icon-component/get-node-icon-cp block {:size icon-size :color? true :link? link?})
-        with-icon? (and (some? icon)
-                        (or (and (db/page? block)
-                                 (not (:library? config)))
-                            (:logseq.property/icon block)
-                            link?
-                            (some :logseq.property/icon (:block/tags block))
-                            (contains? #{"pdf"} (:logseq.property.asset/type block))))]
+        with-icon? (block-control-with-icon? block config icon link?)
+        movable? (not (comments-model/comment-block? block))]
     [:div.block-control-wrap.flex.flex-row.items-center.h-6
-     {:class (util/classnames [{:is-order-list order-list?
-                                :is-with-icon with-icon?
-                                :bullet-closed collapsed?
-                                :bullet-hidden (:hide-bullet? config)}])}
+     (cond-> {:data-has-children (boolean has-children?)
+              :class (util/classnames [{:is-order-list order-list?
+                                        :is-with-icon with-icon?
+                                        :bullet-closed collapsed?
+                                        :bullet-hidden (:hide-bullet? config)}])}
+       heading (assoc :data-heading heading
+                      :style {"--ls-block-icon-size" (str icon-size "px")}))
+     (when (and (not page-title?) editing-user)
+       (editing-user-avatar editing-user))
      (when (and (or (not fold-button-right?) collapsable? collapsed?)
                 (not (:table? config)))
        [:a.block-control
@@ -1762,9 +2496,10 @@
          :on-click (fn [event]
                      (util/stop event)
                      (state/clear-edit!)
+                     (state/set-state! :editor/container-id container-id)
                      (p/do!
                       (if ref?
-                        (state/toggle-collapsed-block! uuid)
+                        (state/toggle-collapsed-block! uuid container-id)
                         (if collapsed?
                           (editor-handler/expand-block! uuid)
                           (editor-handler/collapse-block! uuid)))
@@ -1773,7 +2508,7 @@
                      (when (and (state/developer-mode?) (.-metaKey event))
                        (js/console.debug "[block config]==" config)))}
         [:span {:class (if (or (and control-show? (or collapsed? collapsable?))
-                               (and collapsed? (or page-title? order-list? config/publishing? (util/mobile?))))
+                               (and collapsed? (or order-list? config/publishing? (util/mobile?))))
                          "control-show cursor-pointer"
                          "control-hide")}
          (ui/rotating-arrow collapsed?)]])
@@ -1790,13 +2525,13 @@
                                                (not collapsed?))
                                       " hide-inner-bullet")
                                     (when order-list? " as-order-list typed-list"))}
-                        (not (util/mobile?))
+                        (and movable? (not (util/mobile?)))
                         (assoc
                          :draggable true
                          :on-drag-start (fn [event]
                                           (reset! *bullet-dragging? true)
                                           (util/stop-propagation event)
-                                          (on-drag-start event block block-id))
+                                          (on-drag-start event (or (:original-block config) block) block-id))
                          :on-drag-end (fn [_e]
                                         (reset! *bullet-dragging? false))))
 
@@ -1832,17 +2567,42 @@
 
                        :else
                        bullet)]
-         (when-not @*bullet-dragging?
+         (if @*bullet-dragging?
+           bullet'
            (ui/tooltip
             bullet'
-            [:div.flex.flex-col.gap-1.p-2
-             (when-let [created-by (and (ldb/get-graph-rtc-uuid (db/get-db))
-                                        (:logseq.property/created-by-ref block))]
-               [:div (:block/title created-by)])
-             [:div "Created: " (date/int->local-time-2 (:block/created-at block))]
-             [:div "Last edited: " (date/int->local-time-2 (:block/updated-at block))]]))))]))
+                    [:div.flex.flex-col.gap-1.p-2
+                     (when-let [created-by (:logseq.property/created-by-ref block)]
+                       [:div (:block/title created-by)])
+             [:div (t :block/created-label (date/int->local-time-2 (:block/created-at block)))]
+             [:div (t :block/last-edited-label (date/int->local-time-2 (:block/updated-at block)))]]))))]))
 
-(rum/defc dnd-separator
+(defn- url-property-validation-effect-deps
+  "Re-validate URL property values when the title changes so the error icon updates."
+  [block]
+  [(:db/id block)
+   (some-> (:logseq.property/created-from-property block) :db/id)
+   (:block/title block)])
+
+(defn- block-control-with-children
+  [config block opts child-uuids]
+  (let [collapsed? (:collapsed? config)
+        has-children? (and (not (entity/leaf-property-value? block))
+                           (boolean (if collapsed?
+                                      (:block.temp/has-children? block)
+                                      (seq child-uuids))))
+        block' (assoc block :block.temp/has-children? has-children?)]
+    (block-control config block' (assoc opts :has-children? has-children?))))
+
+(hsx/defc subscribed-block-control
+  [config block opts]
+  (with-library-child-uuids
+   config
+   (:child-uuids opts)
+   (fn [visible-uuids]
+     (block-control-with-children config block opts visible-uuids))))
+
+(hsx/defc dnd-separator
   [move-to]
   [:div.relative
    [:div.dnd-separator.absolute
@@ -1865,33 +2625,44 @@
                        item-content (.. target -nextSibling -data)]
                    (editor-handler/toggle-list-checkbox block item-content)))}))
 
-(declare block-content)
-
 (declare src-cp)
 
-(rum/defc ^:large-vars/cleanup-todo text-block-title
+(defn- ast-displayed-math-formula
+  [ast]
+  (some (fn [form]
+          (when (and (vector? form)
+                     (= "Displayed_Math" (first form)))
+            (not-empty (string/trim (second form)))))
+        (tree-seq coll? seq ast)))
+
+(defn- page-ref-math-cp
+  [formula]
+  (latex/latex formula false true))
+
+(hsx/defc ^:large-vars/cleanup-todo text-block-title
   [config block]
   (let [format :markdown
         block (if-not (:block.temp/ast-title block)
-                (merge block (block/parse-title-and-body uuid format false
-                                                         (:block/title block)))
+                (merge block (block/parse-title-and-body uuid format (:block/title block)))
                 block)
         block-ast-title (:block.temp/ast-title block)
         config (assoc config :block block)
         level (:level config)
         block-ref? (:block-ref? config)
         block-type (or (keyword (pu/lookup block :logseq.property/ls-type)) :default)
-        ;; `heading-level` is for backward compatibility, will remove it in later releases
-        heading-level (:block/heading-level block)
-        heading (or
-                 (and heading-level
-                      (<= heading-level 6)
-                      heading-level)
-                 (pu/lookup block :logseq.property/heading))
-        heading (if (true? heading) (min (inc level) 6) heading)
-        elem (if heading
+        heading (block-heading-level block level)
+        video-title? (block-video/contains-video-macro? block-ast-title)
+        elem (cond
+               video-title?
+               (keyword (str "div.block-title-wrap.has-video-embed"
+                             (when heading ".as-heading")
+                             (when block-ref? ".as-inline")))
+
+               heading
                (keyword (str "h" heading ".block-title-wrap.as-heading"
                              (when block-ref? ".as-inline")))
+
+               :else
                :span.block-title-wrap)]
     (->elem
      elem
@@ -1922,8 +2693,7 @@
                              (or (pu/lookup block :logseq.property.pdf/hl-page)
                                  "?"))]]
 
-                      (when (and area? (or (get-in block [:block/properties :hl-stamp])
-                                           (:logseq.property.pdf/hl-image block)))
+                      (when (and area? (:logseq.property.pdf/hl-image block))
                         (pdf-assets/area-display block))])]
        (remove-nils
         (concat
@@ -1934,31 +2704,45 @@
                          (and (:page-ref? config)
                               (= 1 (count block-ast-title))
                               (= "Link" (ffirst block-ast-title)))
-                         (assoc :node-ref-link-only? true))]
-           (map-inline config' block-ast-title))
+                         (assoc :node-ref-link-only? true)
+                         (integer? heading)
+                         (assoc :parent-heading heading))]
+           (cond
+             video-title?
+             (video-inline-segments-cp config' block-ast-title)
 
-         (when (and (seq block-ast-title) (ldb/class-instance?
-                                           (entity-plus/entity-memoized (db/get-db) :logseq.class/Cards)
-                                           block))
-           [(ui/tooltip
-             (shui/button
-              {:variant :ghost
-               :size :sm
-               :class "ml-2 !px-1 !h-5 text-xs text-muted-foreground"
-               :on-click (fn [e]
-                           (util/stop e)
-                           (state/pub-event! [:modal/show-cards (:db/id block)]))}
-              "Practice")
-             [:div "Practice cards"])])))))))
+             (and (:page-ref? config) (empty? block-ast-title))
+             (if-let [formula (ast-displayed-math-formula (:block.temp/ast-body block))]
+               [(page-ref-math-cp formula)]
+               (map-inline config' block-ast-title))
 
-(rum/defc block-title-aux
+             :else
+             (map-inline config' block-ast-title)))))))))
+
+(hsx/defc flashcards-practice-button
+  [block-id]
+  (let [_ (rfx/use-sub [:config])]
+    (when (state/enable-flashcards?)
+      (ui/tooltip
+       (shui/button
+        {:variant :ghost
+         :size :sm
+         :class "!px-1 text-xs text-muted-foreground"
+         :on-click (fn [e]
+                     (util/stop e)
+                     (state/pub-event! [:modal/show-cards block-id]))}
+        (t :block/practice))
+       [:div (t :block/practice-cards)]))))
+
+(hsx/defc block-title-aux
   [config block {:keys [query? *show-query?]}]
-  (let [[hover? set-hover?] (rum/use-state false)
+  (let [[hover? set-hover?] (hooks/use-state false)
         blank? (string/blank? (:block/title block))
         opacity (if hover? "opacity-100" "opacity-0")
         query (:logseq.property/query block)
         advanced-query? (and query? (= :code (:logseq.property.node/display-type query)))
         show-query? (and *show-query? @*show-query?)
+        [property-validation-message set-property-validation-message!] (hooks/use-state nil)
         query-setting (when query?
                         (ui/tooltip
                          (shui/button
@@ -1969,9 +2753,22 @@
                                               (util/stop e)
                                               (when *show-query? (swap! *show-query? not)))}
                           (ui/icon "settings"))
-                         [:div.opacity-75 (if show-query?
-                                            "Hide query"
-                                            "Set query")]))]
+                                 [:div.opacity-75 (if show-query?
+                                                    (t :block/hide-query)
+                                                    (t :block/set-query))]))]
+    (hooks/use-effect!
+     (fn []
+       (if-let [property (:logseq.property/created-from-property block)]
+         (if (= :url (:logseq.property/type property))
+           (p/let [messages (db-async/<invoke-db-worker :thread-api/validate-property-value
+                                                        (state/get-current-repo)
+                                                        {:property property
+                                                         :value (:db/id block)})]
+             (set-property-validation-message! (first messages)))
+           (set-property-validation-message! nil))
+         (set-property-validation-message! nil))
+       nil)
+     (url-property-validation-effect-deps block))
     [:div
      (merge
       {:class (if query?
@@ -1983,36 +2780,41 @@
         (when (fn? on-title-click)
           {:on-click on-title-click})))
      (cond
-       (and query? (and blank? (or advanced-query? show-query?)))
-       [:span.opacity-75.hover:opacity-100 "Untitled query"]
+       (and query? blank? (or advanced-query? show-query?))
+      [:span.opacity-75.hover:opacity-100 (t :block/untitled-query)]
        (and query? blank?)
        (query-builder-component/builder query {})
        :else
        (text-block-title config block))
      query-setting
-     (when-let [property (:logseq.property/created-from-property block)]
-       (when-let [message (when (= :url (:logseq.property/type property))
-                            (first (outliner-property/validate-property-value (db/get-db) property (:db/id block))))]
-         (ui/tooltip
-          (shui/button
-           {:size :sm
-            :variant :ghost
-            :class "ls-type-warning ls-small-icon px-1 !py-0 h-4 ml-1"}
-           (ui/icon "alert-triangle"))
-          [:div.opacity-75 message])))]))
+     (when (cards-block? block)
+       (flashcards-practice-button (:db/id block)))
+     (when-let [message property-validation-message]
+                 (ui/tooltip
+                  (shui/button
+                   {:size :sm
+                    :variant :ghost
+                    :class "ls-type-warning ls-small-icon px-1 !py-0 h-4 ml-1"}
+                   (ui/icon "alert-triangle"))
+                  [:div.opacity-75 message]))]))
 
-(rum/defc block-title < rum/reactive db-mixins/query
+(hsx/defc block-title
   [config block {:keys [*show-query?]}]
-  (let [block' (db/entity (:db/id block))
-        node-display-type (:logseq.property.node/display-type block')
-        db (db/get-db)
-        query? (ldb/class-instance? (entity-plus/entity-memoized db :logseq.class/Query) block')]
+  (let [node-display-type (:logseq.property.node/display-type block)
+        display-title (:display-title config)
+        query? (query-block? block)]
     (cond
-      (and (:page-title? config) (ldb/page? block) (string/blank? (:block/title block)))
-      [:div.opacity-75 "Untitled"]
+      display-title
+      (text-block-title (dissoc config :display-title)
+                        (-> block
+                            (assoc :block/title display-title)
+                            (dissoc :block.temp/ast-title :block.temp/ast-body)))
+
+      (and (:page-title? config) (entity/page? block) (string/blank? (:block/title block)))
+      [:div.opacity-75 (t :ui/untitled)]
 
       (and (ldb/asset? block)
-           (= :pdf (some-> (:logseq.property.asset/type block) string/lower-case keyword)))
+           (not (block-asset/media-asset? block)))
       (asset-cp config block)
 
       (:raw-title? config)
@@ -2024,32 +2826,33 @@
 
       ;; TODO: switched to https://cortexjs.io/mathlive/ for editing
       (= :math node-display-type)
-      [:div.math-block
-       (latex/latex (:block/title block) true true)]
+      (if (:page-ref? config)
+        (page-ref-math-cp (:block/title block))
+        [:div.math-block
+         (latex/latex (:block/title block) true true)])
 
-      (seq (:logseq.property/_query block'))
-      (query-builder-component/builder block' {})
+      (:logseq.property/query-block? block)
+      (query-builder-component/builder block {})
 
       :else
       (block-title-aux config block {:query? query?
                                      :*show-query? *show-query?}))))
 
-(rum/defcs db-properties-cp < rum/static
-  {:init (fn [state]
-           (let [container-id (or (:container-id (first (:rum/args state)))
-                                  (state/get-next-container-id))]
-             (assoc state ::initial-container-id container-id)))}
-  [state config block opts]
-  (property-component/properties-area block
-                                      (merge
-                                       config
-                                       {:inline-text inline-text
-                                        :page-cp page-cp
-                                        :block-cp blocks-container
-                                        :editor-box (state/get-component :editor/box)
-                                        :container-id (or (:container-id config)
-                                                          (::initial-container-id state))}
-                                       opts)))
+(hsx/defc db-properties-cp
+  [config block opts]
+  (let [initial-container-id (hooks/use-memo #(or (:container-id config)
+                                                 (state/get-next-container-id))
+                                             [(:container-id config)])]
+    (property-component/properties-area block
+                                        (merge
+                                         config
+                                         {:inline-text inline-text
+                                          :page-cp page-cp
+                                          :block-cp blocks-container
+                                          :editor-box (state/get-component :editor/box)
+                                          :container-id (or (:container-id config)
+                                                            initial-container-id)}
+                                         opts))))
 
 (defn- target-forbidden-edit?
   [target]
@@ -2068,18 +2871,72 @@
         (dom/has-class? target "fn"))
    (dom/has-class? target "image-resize")
    (dom/closest target "a")
+   (dom/closest target ".cloze")
+   (dom/closest target ".cloze-revealed")
    (dom/closest target ".query-table")))
+
+(defn- comments-area-target?
+  [target]
+  (boolean (util/rec-get-node target "ls-comments-area")))
+
+(defn- video-embed-target?
+  [target]
+  (boolean
+   (or
+    (dom/closest target ".video-embed-shell")
+    (dom/closest target ".video-embed-frame")
+    (dom/closest target ".video-embed-resize-handle"))))
+
+(defn- caret-range-from-point
+  [e block-dom-element]
+  (when-let [node (some-> block-dom-element
+                          (dom/by-class "block-content-inner")
+                          first)]
+    (let [doc (or (gobj/get node "ownerDocument") js/document)
+          win (or (gobj/get doc "defaultView") js/window)
+          x (gobj/get e "clientX")
+          y (gobj/get e "clientY")
+          range (cond
+                  (fn? (gobj/get doc "caretRangeFromPoint"))
+                  (.caretRangeFromPoint doc x y)
+
+                  (fn? (gobj/get doc "caretPositionFromPoint"))
+                  (when-let [pos (.caretPositionFromPoint doc x y)]
+                    (let [range (.createRange doc)]
+                      (.setStart range (gobj/get pos "offsetNode") (gobj/get pos "offset"))
+                      (.collapse range true)
+                      range)))]
+      (when range
+        (let [selection (.getSelection win)]
+          (.removeAllRanges selection)
+          (.addRange selection range)
+          (util/caret-range node))))))
+
+(defonce *block-last-mouse-event (atom nil))
+
+(defn- remember-block-pointer!
+  [^js e]
+  (reset! *block-last-mouse-event
+          {:client-x (.-clientX e)
+           :client-y (.-clientY e)}))
+
+(defn- touch-scroll-pointer-down?
+  "A pointerdown during a scroll is the touch that scrolls on mobile, not a
+  tap. On desktop it is a click: the page also scrolls by itself (moving a
+  block scrolls it into view) and the click must still edit."
+  []
+  (boolean (and (util/mobile?) (state/get-state :ui/scrolling?))))
 
 (defn- block-content-on-pointer-down
   [e block block-id edit-input-id content config]
-  (when-not @(:ui/scrolling? @state/state)
+  (when-not (touch-scroll-pointer-down?)
     (let [target (.-target e)
           selection-blocks (state/get-selection-blocks)
           starting-block (state/get-selection-start-block-or-first)
           mobile? (util/mobile?)
           mobile-selection? (and mobile? (seq selection-blocks))
           block-dom-element (util/rec-get-node target "ls-block")]
-      (if mobile-selection?
+      (if (and mobile-selection? (not (comments-area-target? target)))
         (let [ids (set (state/get-selection-block-ids))]
           (if (contains? ids (:block/uuid block))
             (do
@@ -2088,19 +2945,30 @@
                 (state/set-state! :mobile/show-action-bar? false)))
             (state/conj-selection-block! block-dom-element)))
         (when-not (or
+                   (comments-area-target? target)
                    (:closed-values? config)
                    (> (count content) (state/block-content-max-length (state/get-current-repo))))
           (let [target (gobj/get e "target")
                 button (gobj/get e "buttons")
                 shift? (gobj/get e "shiftKey")
                 meta? (util/meta-key? e)
-                forbidden-edit? (target-forbidden-edit? target)
+                video-embed? (video-embed-target? target)
+                forbidden-edit? (and (not video-embed?)
+                                     (target-forbidden-edit? target))
                 get-cursor-range #(some-> block-dom-element
                                           (dom/by-class "block-content-inner")
                                           first
                                           util/caret-range)
                 mobile-range (when mobile? (get-cursor-range))]
             (when (and (not forbidden-edit?) (contains? #{1 0} button))
+              (when (= 1 button)
+                (remember-block-pointer! e)
+                (block-selection/set-pointer-down!))
+              ;; util/stop'd pointerdowns below suppress the mousedown that
+              ;; would otherwise flush the editor via escape-editing
+              (when-let [editing-block (state/get-edit-block)]
+                (when-not (= (:block/uuid editing-block) (:block/uuid block))
+                  (editor-handler/save-current-block!)))
               (cond
                 (and meta? shift?)
                 (when-not (empty? selection-blocks)
@@ -2129,40 +2997,40 @@
                   (state/set-selection-start-block! block-dom-element))
 
                 :else
-                (let [block (or (db/entity [:block/uuid (:block/uuid block)]) block)]
-                  (mobile-util/mobile-focus-hidden-input)
-                  (editor-handler/clear-selection!)
-                  (editor-handler/unhighlight-blocks!)
-                  (p/do!
-                   (state/pub-event! [:editor/save-code-editor])
+                (if video-embed?
+                  (do
+                    (util/stop e)
+                    (editor-handler/edit-block! block :max {:container-id (:container-id config)}))
+                  (let [point-cursor-range (when-not mobile?
+                                             (caret-range-from-point e block-dom-element))]
+                    (when-not mobile?
+                      (.preventDefault e))
+                    (mobile-util/mobile-focus-hidden-input)
+                    (editor-handler/clear-selection!)
+                    (editor-format/unhighlight-blocks!)
+                    (p/do!
+                     (state/pub-event! [:editor/save-code-editor])
 
-                   (when-not (:block.temp/load-status (db/entity (:db/id block)))
-                     (db-async/<get-block (state/get-current-repo) (:db/id block) {:children? false}))
+                     (let [cursor-range (or point-cursor-range
+                                            (if mobile? mobile-range (get-cursor-range)))]
+                       (state/set-editing!
+                        edit-input-id
+                        (:block/title block)
+                        block
+                        cursor-range
+                        {:move-cursor? false
+                         :container-id (:container-id config)}))
 
-                   (let [cursor-range (if mobile? mobile-range (get-cursor-range))
-                         block (db/entity (:db/id block))
-                         content (:block/title block)]
+                     (state/set-selection-start-block! block-dom-element))))))))))))
 
-                     (state/set-editing!
-                      edit-input-id
-                      content
-                      block
-                      cursor-range
-                      {:db (db/get-db)
-                       :move-cursor? false
-                       :container-id (:container-id config)}))
-
-                   (state/set-selection-start-block! block-dom-element)))))))))))
-
-(rum/defc dnd-separator-wrapper < rum/reactive
-  [block block-id top?]
-  (let [dragging? (rum/react *dragging?)
-        drag-to-block (rum/react *drag-to-block)
-        move-to (rum/react *move-to)]
+(hsx/defc dnd-separator-wrapper
+  [_block block-id top?]
+  (let [[dragging?] (hooks/use-atom *dragging?)
+        [drag-to-block] (hooks/use-atom *drag-to-block)
+        [move-to] (hooks/use-atom *move-to)]
     (when (and
            dragging?
            (= block-id drag-to-block)
-           (not (:block/pre-block? block))
            move-to)
       (when-not (or (and top? (not= move-to :top))
                     (and (not top?) (= move-to :top)))
@@ -2174,7 +3042,7 @@
     [:div.block-slotted-body
      (plugins/hook-block-slot
       :block-content-slotted
-      (-> block (dissoc :block/children :block/page)))]
+      (dissoc block :block/page))]
 
     (when-not (contains? #{:code :math} (:logseq.property.node/display-type block))
       (let [title-collapse-enabled? (:outliner/block-title-collapse-enabled? (state/get-config))]
@@ -2186,30 +3054,34 @@
                                 (some? (mldoc/extract-first-query-from-ast body))))))
           [:div.block-body
            (let [body (block/trim-break-lines! (:block.temp/ast-body block))
-                 uuid (:block/uuid block)]
+                 uuid (:block/uuid block)
+                 raw-content (or (:block/raw-title block) (:block/title block) "")
+                 deprecated-org-quote? (boolean (re-find #"(?i)^\s*#\+BEGIN_QUOTE" (str raw-content)))
+                 config (if deprecated-org-quote? (assoc config :deprecated-org-quote? true) config)]
              (for [[idx child] (medley/indexed body)]
                (when-let [block (markup-element-cp config child)]
-                 (rum/with-key (block-child block)
-                   (str uuid "-" idx)))))])))))
+                 ^{:key (str uuid "-" idx)}
+                 [block-child block])))])))))
 
-(rum/defcs block-tag <
-  (rum/local false ::hover?)
-  (rum/local false ::hover-container?)
-  [state block tag config popup-opts]
-  (let [*hover? (::hover? state)
-        *hover-container? (::hover-container? state)
+(hsx/defc block-tag
+  [block tag config popup-opts]
+  (let [*hover? (hooks/use-memo #(atom false) [])
+        *hover-container? (hooks/use-memo #(atom false) [])
+        [hover?] (hooks/use-atom *hover?)
+        [_hover-container?] (hooks/use-atom *hover-container?)
         private-tag? (ldb/private-tags (:db/ident tag))]
     [:div.block-tag
      {:key (str "tag-" (:db/id tag))
       :class (str (when private-tag? "private-tag ")
-                  (when @*hover?
+                          (when hover?
                     (if private-tag? "!px-1" "!pl-0")))
       :on-mouse-over #(reset! *hover-container? true)
       :on-mouse-out #(reset! *hover-container? false)}
      (if (util/mobile?)
        (page-cp (assoc config
                        :disable-preview? true
-                       :tag? true)
+                       :tag? true
+                       :skip-async-load? true)
                 tag)
        [:div.flex.items-center
         {:on-mouse-over #(reset! *hover? true)
@@ -2224,21 +3096,21 @@
                                  {:key "Go to tag"
                                   :on-click #(route-handler/redirect-to-page! (:block/uuid tag))}
                                  (str "Go to #" (:block/title tag))
-                                 (shui/dropdown-menu-shortcut (shortcut-utils/decorate-binding "mod+click")))
+                                 (ui/dropdown-shortcut "mod+click"))
                                 (shui/dropdown-menu-item
                                  {:key "Open tag in sidebar"
                                   :on-click #(state/sidebar-add-block! (state/get-current-repo) (:db/id tag) :page)}
                                  "Open in sidebar"
-                                 (shui/dropdown-menu-shortcut (shortcut-utils/decorate-binding "shift+click")))
+                                 (ui/dropdown-shortcut "shift+click"))
                                 (when-not (ldb/private-tags (:db/ident tag))
                                   (shui/dropdown-menu-item
                                    {:key "Remove tag"
                                     :on-click #(db-property-handler/delete-property-value! (:db/id block) :block/tags (:db/id tag))}
-                                   "Remove tag"))])
+                                   (t :block/remove-tag)))])
                              popup-opts))}
-        (if (and @*hover? (not private-tag?) (not config/publishing?))
+                (if (and hover? (not private-tag?) (not config/publishing?))
           [:a.inline-flex.text-muted-foreground
-           {:title "Remove this tag"
+             {:title (t :block/remove-this-tag)
             :style {:margin-top 1
                     :padding-left 2
                     :margin-right 2}
@@ -2252,10 +3124,11 @@
         (page-cp (assoc config
                         :disable-preview? true
                         :tag? true
+                        :skip-async-load? true
                         :hide-tag-symbol? true)
                  tag)])]))
 
-(rum/defc tags-cp
+(hsx/defc tags-cp
   "Tags without inline or hidden tags"
   [config block]
   (when (:block/raw-title block)
@@ -2275,11 +3148,10 @@
           tags-count (count block-tags)]
       (when (seq block-tags)
         (if (< tags-count 3)
-          [:div.block-tags.gap-1
+         [:div.block-tags.gap-1
            (for [tag block-tags]
-             (rum/with-key
-               (block-tag block tag config popup-opts)
-               (str "tag-" (:db/id tag))))]
+             ^{:key (str "tag-" (:db/id tag))}
+             [block-tag block tag config popup-opts])]
           [:div.block-tags.cursor-pointer
            {:on-pointer-down (fn [e]
                                (shui/popup-show! e
@@ -2288,7 +3160,7 @@
                                                      [:div.flex.flex-row.items-center.gap-1
                                                       (when-not (ldb/private-tags (:db/ident tag))
                                                         (shui/button
-                                                         {:title "Remove tag"
+                                                         {:title (t :block/remove-tag)
                                                           :variant :ghost
                                                           :class "!p-1 text-muted-foreground"
                                                           :size :sm
@@ -2296,100 +3168,404 @@
                                                          (ui/icon "X" {:size 14})))
                                                       (page-cp (assoc config
                                                                       :tag? true
+                                                                      :skip-async-load? true
                                                                       :disable-preview? true) tag)]))
                                                  popup-opts))}
-           (for [tag (take 2 block-tags)]
+          (for [tag (take 2 block-tags)]
              [:div.block-tag.pl-2
               {:key (str "tag-" (:db/id tag))}
               (page-cp (assoc config
                               :tag? true
+                              :skip-async-load? true
                               :disable-preview? true
                               :disable-click? true) tag)])
-           [:div.text-sm.opacity-50.ml-1
+          [:div.text-sm.opacity-50.ml-1
             (str "+" (- tags-count 2))]])))))
 
-(rum/defc block-positioned-properties
-  [config block position]
-  (let [properties (outliner-property/get-block-positioned-properties (db/get-db) (:db/id block) position)
-        opts (merge config
+(defn- bottom-row-focus-elements
+  [^js row]
+  (->> (array-seq (.querySelectorAll row "[data-bottom-row-nav='true']"))
+       (filter (fn [^js el]
+                 (pos? (.-length (.getClientRects el)))))
+       vec))
+
+(defn- focus-bottom-row-item!
+  [^js row index]
+  (when-let [el (nth (bottom-row-focus-elements row) index nil)]
+    (.focus el)
+    true))
+
+(defn- move-bottom-row-focus!
+  [^js el direction]
+  (when-let [^js row (.closest el ".bottom-properties-row")]
+    (let [items (bottom-row-focus-elements row)
+          current-index (or (first (keep-indexed (fn [idx item]
+                                                   (when (identical? item el) idx))
+                                                 items))
+                            0)
+          last-index (max 0 (dec (count items)))
+          next-index (case direction
+                       :prev (max 0 (dec current-index))
+                       :next (min last-index (inc current-index))
+                       current-index)]
+      (focus-bottom-row-item! row next-index))))
+
+(defn- trigger-bottom-pill-edit!
+  [^js pill]
+  (when-let [trigger (some-> pill
+                             (.querySelector ".bottom-property-content .jtrigger"))]
+    (if (some-> pill (.querySelector ".bottom-property-content [data-popup-active]"))
+      (shui/popup-hide!)
+      (.click trigger))
+    true))
+
+(defn- focus-block-editor-from-bottom-row!
+  [^js row]
+  (when-let [^js current-block (.closest row ".ls-block")]
+    (.blur row)
+    (when-let [block-id (some-> (dom/attr current-block "blockid") uuid)]
+      (let [container-id (some-> (dom/attr current-block "containerid") js/parseInt)]
+        (editor-handler/edit-block! {:block/uuid block-id}
+                                    :max
+                                    {:container-id container-id})))))
+
+(defn- handle-bottom-row-vertical-nav!
+  [^js row key]
+  (case key
+    "ArrowUp"
+    (focus-block-editor-from-bottom-row! row)
+
+    "ArrowDown"
+    (editor-handler/move-cross-boundary-up-down :down {:exclude-property? true})
+
+    nil))
+
+(defn- handle-bottom-properties-row-key-down!
+  [e]
+  (let [key (util/ekey e)
+        ^js row (.-currentTarget e)
+        ^js active-el (.-activeElement js/document)]
+    (cond
+      (= "ArrowUp" key)
+      (do
+        (util/stop e)
+        (handle-bottom-row-vertical-nav! row key))
+
+      (= "ArrowDown" key)
+      (do
+        (util/stop e)
+        (handle-bottom-row-vertical-nav! row key))
+
+      (contains? #{"ArrowLeft" "ArrowRight"} key)
+      (do
+        (util/stop e)
+        (if (and active-el
+                 (= "true" (.getAttribute active-el "data-bottom-row-nav")))
+          (move-bottom-row-focus! active-el (if (= key "ArrowLeft") :prev :next))
+          (let [items (bottom-row-focus-elements row)]
+            (when (seq items)
+              (.focus (first items))))))
+
+      :else
+      nil)))
+
+(defn- handle-bottom-pill-key-down!
+  [e]
+  (let [key (util/ekey e)
+        ^js pill (.-currentTarget e)]
+    (cond
+      (contains? #{"ArrowUp" "ArrowDown"} key)
+      (do
+        (util/stop e)
+        (some-> pill
+                (.closest ".bottom-properties-row")
+                (handle-bottom-row-vertical-nav! key)))
+
+      (contains? #{" " "Enter"} key)
+      (do
+        (util/stop e)
+        (trigger-bottom-pill-edit! pill))
+
+      :else
+      nil)))
+
+(defn- bottom-property-pill-cp
+  [block property opts bottom-property-index truncate-index]
+  (let [many-node? (and (= :node (:logseq.property/type property))
+                        (= :db.cardinality/many (:db/cardinality property)))
+        property-value (get block (:db/ident property))
+        empty-placeholder? (= :logseq.property/empty-placeholder (:db/ident property-value))
+        has-value? (and (some? property-value) (not empty-placeholder?))]
+    [:div.bottom-property-pill.bottom-property-pill-focusable
+     {:key (str (:db/id block) "-" (:db/id property))
+      :class (util/classnames [{:bottom-property-pill-wrap many-node?
+                                :bottom-property-pill-truncate (and (some? truncate-index)
+                                                                    (= bottom-property-index truncate-index))
+                                :bottom-property-pill-after-truncate (and (some? truncate-index)
+                                                                          (> bottom-property-index truncate-index))}])
+      :data-bottom-property-pill true
+      :data-bottom-pill-focusable true
+      :data-bottom-row-nav true
+      :tab-index -1
+      :on-key-down handle-bottom-pill-key-down!}
+   [:div.flex.flex-row.items-center
+    (property-component/property-key-cp block property opts)
+    [:div.select-none ":"]]
+   [:div {:class (util/classnames
+                  ["bottom-property-content property-value-container"
+                   {:bottom-property-content-wrap many-node?}])
+          :style {:min-height 20}}
+    (pv/property-value block property opts)
+    (when (and has-value?
+               (contains? #{:date :datetime} (:logseq.property/type property)))
+      [:button.bottom-property-edit-icon.select-none
+       {:type "button"
+        :on-click (fn [e]
+                    (util/stop e)
+                    (some-> (.-currentTarget e)
+                            (.closest ".bottom-property-pill")
+                            trigger-bottom-pill-edit!))}
+       (ui/icon "edit" {:size 15})])]]))
+
+(defn- hidden-block-below-property?
+  "Icon is rendered on the block itself, never as a bottom pill."
+  [property]
+  (= :logseq.property/icon (:db/ident property)))
+
+(defn- zoom-in-root-block?
+  "True when this block is the focused block-route root (bullet zoom-in)."
+  [config block]
+  (and (:block? config)
+       (= (:id config) (str (:block/uuid block)))))
+
+(defn- show-block-below-hidden-properties-pill-toggle?
+  "Outliner blocks only show this control on the zoom-in root."
+  [config block page? has-hidden-properties?]
+  (and has-hidden-properties?
+       (not page?)
+       (zoom-in-root-block? config block)))
+
+(defn- show-block-below-properties-row?
+  [visible-property-uuids {:keys [show-hidden-properties-pill-toggle?
+                                  show-hidden-properties-control?
+                                  show-add-property-button?]}]
+  (boolean
+   (or (seq visible-property-uuids)
+       show-hidden-properties-pill-toggle?
+       show-hidden-properties-control?
+       show-add-property-button?)))
+
+(hsx/defc positioned-property-row
+  [block property opts]
+  (when-not (and (= :block-below (:property-position opts))
+                 (hidden-block-below-property? property))
+    (if (= :block-below (:property-position opts))
+      (bottom-property-pill-cp block property opts nil nil)
+      (pv/property-value block property (assoc opts :show-tooltip? true)))))
+
+(defn- bottom-property-pill-items
+  [block properties opts truncate-index]
+  (->> properties
+       (map-indexed (fn [idx property]
+                      (bottom-property-pill-cp block property opts idx truncate-index)))
+       vec))
+
+(defn- measure-bottom-pills-overflow!
+  [^js el *overflow-state expanded?]
+  (when el
+    (.setAttribute el "data-measuring" "true")
+    (let [state
+          (try
+            (let [max-scroll-width
+                  (fn [elements]
+                    (reduce (fn [acc ^js element]
+                              (max acc (.-scrollWidth element)))
+                            0
+                            (array-seq elements)))
+                  pill-natural-width
+                  (fn [^js pill]
+                    (let [^js content (.querySelector pill ".bottom-property-content")
+                          ^js pill-rect (.getBoundingClientRect pill)
+                          content-rect (when content (.getBoundingClientRect content))
+                          content-width (if content-rect (.-width content-rect) 0)
+                          ;; Nested node refs can hide their natural width behind local overflow styles.
+                          content-scroll (if content
+                                           (max (.-scrollWidth content)
+                                                (max-scroll-width
+                                                 (.querySelectorAll content ".page-ref > span, .block-title-wrap, .multi-values.jtrigger")))
+                                           0)
+                          pill-chrome (max 0 (- (.-width pill-rect) content-width))]
+                      (+ pill-chrome content-scroll)))
+                  pills (array-seq (.querySelectorAll el "[data-bottom-property-pill='true']"))
+                  gap' (js/parseFloat (.-columnGap (js/getComputedStyle el)))
+                  gap (if (js/isNaN gap') 0 gap')
+                  available-width (.-clientWidth el)
+                  pill-widths (mapv (fn [^js pill]
+                                      (js/Math.ceil (pill-natural-width pill)))
+                                    pills)
+                  natural-truncate-index (bottom-properties-layout/first-overflow-index pill-widths gap available-width)
+                  overflow? (or (some? natural-truncate-index)
+                                (> (.-scrollWidth el) (inc available-width)))]
+              {:overflow? overflow?
+               :truncate-index (when-not expanded? natural-truncate-index)})
+            (finally
+              (.removeAttribute el "data-measuring")))]
+      (when (not= state @*overflow-state)
+        (reset! *overflow-state state)))))
+
+(hsx/defc bottom-properties-expand-button
+  [expanded? set-expanded!]
+  (let [label (t (if expanded?
+                   :property/collapse-bottom-pills
+                   :property/expand-bottom-pills))]
+    (shui/button
+     {:variant :secondary
+      :size :sm
+      :class "bottom-property-control-btn bottom-property-expand-btn"
+      :tab-index 0
+      :data-bottom-row-nav true
+      :aria-label label
+      :aria-expanded (str expanded?)
+      :on-click (fn [e]
+                  (util/stop e)
+                  (set-expanded! (not expanded?)))}
+     (ui/icon (if expanded? "chevron-up" "chevron-down")
+              {:size 16 :class "bottom-property-action-icon"})
+     label)))
+
+(hsx/defc block-below-positioned-properties-cp
+  [block properties opts show-hidden-properties-pill-toggle? show-hidden-properties-control? show-add-property-button?]
+  (let [*pills-el (hooks/use-ref nil)
+        *overflow-state (hooks/use-memo #(atom {:overflow? false
+                                                :truncate-index nil})
+                                        [(:block/uuid block) (count properties)])
+        [{:keys [overflow? truncate-index]}] (hooks/use-atom *overflow-state)
+        [expanded? set-expanded!] (hooks/use-state false)]
+    (hooks/use-effect!
+     (fn []
+       (let [^js el (.-current *pills-el)
+             measure! #(measure-bottom-pills-overflow! el *overflow-state expanded?)
+             observer (when (and el (exists? js/ResizeObserver))
+                        (js/ResizeObserver. measure!))
+             mutation-observer (when (and el (exists? js/MutationObserver))
+                                 (js/MutationObserver. measure!))]
+         (measure!)
+         (if observer
+           (.observe observer el)
+           (.addEventListener js/window "resize" measure!))
+         (when mutation-observer
+           (.observe mutation-observer el #js {:childList true
+                                               :subtree true
+                                               :characterData true}))
+         (fn []
+           (if observer
+             (.disconnect observer)
+             (.removeEventListener js/window "resize" measure!))
+           (when mutation-observer
+             (.disconnect mutation-observer)))))
+     [(:block/uuid block) (:block/updated-at block) properties show-hidden-properties-pill-toggle? show-hidden-properties-control? show-add-property-button? expanded?])
+    [:div.positioned-properties.block-below.flex.flex-col.gap-1.text-sm.overflow-x-hidden.w-full.min-w-0
+     [:div
+      {:class (util/classnames
+               ["bottom-properties-row flex flex-row gap-2 items-center w-full min-w-0"
+                (if expanded?
+                  "flex-wrap overflow-x-hidden"
+                  "flex-nowrap overflow-x-hidden")])
+       :data-expanded (str expanded?)
+       :data-bottom-properties-row (str (:block/uuid block))
+       :tab-index -1
+       :on-key-down handle-bottom-properties-row-key-down!}
+      [:div.bottom-properties-pills-strip.flex.flex-row.gap-2.items-center.min-w-0.flex-1.basis-0
+       {:class (util/classnames [(if expanded?
+                                   "flex-wrap overflow-x-hidden"
+                                   "flex-nowrap overflow-x-hidden")])
+        :ref #(set! (.-current *pills-el) %)}
+       (bottom-property-pill-items block properties (assoc opts :expanded? expanded?) truncate-index)
+       (when show-hidden-properties-pill-toggle?
+         (property-component/hidden-properties-toggle-button block {:bottom-pill? true
+                                                                    :bottom-row-nav? true
+                                                                    :tab-index -1}))]
+      (when (or overflow? expanded?)
+        (bottom-properties-expand-button expanded? set-expanded!))
+      (when show-hidden-properties-control?
+        (property-component/hidden-properties-toggle-button block {:icon-only? true
+                                                                   :bottom-row-nav? true
+                                                                   :tab-index 0}))
+      (when show-add-property-button?
+        (property-component/new-property block (assoc opts
+                                                      :property-position :block-below
+                                                      :bottom-row-nav? true
+                                                     :icon-only? true
+                                                     :tab-index 0)))]]))
+
+(hsx/defc block-below-positioned-properties-gate
+  [block properties opts show-hidden-properties-pill-toggle? show-hidden-properties-control? show-add-property-button?]
+  (let [visible-properties (into [] (remove hidden-block-below-property?) properties)]
+    (when (show-block-below-properties-row?
+           visible-properties
+           {:show-hidden-properties-pill-toggle? show-hidden-properties-pill-toggle?
+            :show-hidden-properties-control? show-hidden-properties-control?
+            :show-add-property-button? show-add-property-button?})
+      [block-below-positioned-properties-cp block
+       visible-properties
+       opts
+       show-hidden-properties-pill-toggle?
+       show-hidden-properties-control?
+       show-add-property-button?])))
+
+(hsx/defc positioned-properties-content
+  [config block position properties]
+  (let [opts (merge config
                     {:icon? true
                      :page-cp page-cp
                      :block-cp blocks-container
                      :inline-text inline-text
                      :other-position? true
-                     :property-position position})]
-    (when (seq properties)
-      (case position
+                     :property-position position})
+        has-hidden-properties? (property-component/use-has-hidden-properties
+                                block
+                                config
+                                (not config/publishing?))
+        page? (entity/page? block)
+        show-hidden-properties-pill-toggle? (show-block-below-hidden-properties-pill-toggle?
+                                             config block page? has-hidden-properties?)
+        show-hidden-properties-control? (and has-hidden-properties?
+                                             page?)
+        ;; Page title / sidebar still expose Add property. Nested outliner
+        ;; pages only show properties they already have.
+        show-add-property-button? false]
+    (case position
         :block-below
-        [:div.positioned-properties.block-below.flex.flex-row.gap-2.item-center.flex-wrap.text-sm.overflow-x-hidden
-         (for [property properties]
-           [:div.flex.flex-row.items-center.gap-1
-            {:key (str (:db/id block) "-" (:db/id property))}
-            [:div.flex.flex-row.items-center
-             (property-component/property-key-cp block property opts)
-             [:div.select-none ":"]]
-            [:div.ls-block.property-value-container
-             {:style {:min-height 20}}
-             (pv/property-value block property opts)]])]
+        [block-below-positioned-properties-gate
+         block
+         properties
+         opts
+         show-hidden-properties-pill-toggle?
+         show-hidden-properties-control?
+         show-add-property-button?]
+
         [:div.positioned-properties.flex.flex-row.gap-1.select-none.h-6.self-start
          {:class (name position)}
          (for [property properties]
-           (rum/with-key
-             (pv/property-value block property (assoc opts :show-tooltip? true))
-             (str (:db/id block) "-" (:db/id property))))]))))
+           ^{:key (str (:block/uuid block) "-" (:block/uuid property))}
+           (positioned-property-row block property opts))])))
 
-(rum/defc status-history-cp
-  [status-history]
-  (let [[sort-desc? set-sort-desc!] (rum/use-state true)]
-    [:div.p-2.text-muted-foreground.text-sm.max-h-96
-     [:div.font-medium.mb-2.flex.flex-row.gap-2.items-center
-      [:div "Status history"]
-      (shui/button-ghost-icon (if sort-desc? :arrow-down :arrow-up)
-                              {:title "Sort order"
-                               :class "text-muted-foreground !h-4 !w-4"
-                               :icon-props {:size 14}
-                               :on-click #(set-sort-desc! (not sort-desc?))})]
-     [:div.flex.flex-col.gap-1
-      (for [item (if sort-desc? (reverse status-history) status-history)]
-        (let [status (:logseq.property.history/ref-value item)]
-          [:div.flex.flex-row.gap-1.items-center.text-sm.justify-between
-           [:div.flex.flex-row.gap-1.items-center
-            (icon-component/get-node-icon-cp status {:size 14 :color? true})
-            [:div (:block/title status)]]
-           [:div (date/int->local-time-2 (:block/created-at item))]]))]]))
+(hsx/defc block-positioned-properties
+  [config block position]
+  (when-let [properties (seq (get-in block [:block.temp/positioned-properties position]))]
+    [positioned-properties-content config block position properties]))
 
-(rum/defc task-spent-time-cp
-  [block]
-  (when (and (state/enable-timetracking?) (ldb/class-instance? (db/entity :logseq.class/Task) block))
-    (let [[result set-result!] (rum/use-state nil)
-          repo (state/get-current-repo)
-          [status-history time-spent] result]
-      (hooks/use-effect!
-       (fn []
-         (p/let [result (db-async/<task-spent-time repo (:db/id block))]
-           (set-result! result)))
-       [(:logseq.property/status block)])
-      (when (and time-spent (> time-spent 0))
-        [:div.text-sm.time-spent.ml-1
-         (shui/button
-          {:variant :ghost
-           :size :sm
-           :class "text-muted-foreground !py-0 !px-1 h-6 font-normal"
-           :on-click (fn [e]
-                       (shui/popup-show! (.-target e)
-                                         (fn [] (status-history-cp status-history))
-                                         {:align :end}))}
-          (clock/seconds->days:hours:minutes:seconds time-spent))]))))
-
-(rum/defc ^:large-vars/cleanup-todo block-content < rum/reactive
+(hsx/defc ^:large-vars/cleanup-todo block-content
   [config {:block/keys [uuid] :as block} edit-input-id block-id *show-query?]
   (let [repo (state/get-current-repo)
         format :markdown
         collapsed? (:collapsed? config)
-        content (:block/raw-title block)
+        edit-block block
+        content (or (:block/raw-title block)
+                    (:block/title block))
         content (if (string? content) (string/trim content) "")
         block-ref? (:block-ref? config)
-        block (merge block (block/parse-title-and-body uuid format false content))
+        block (merge block (block/parse-title-and-body uuid format content))
         ast-body (:block.temp/ast-body block)
         ast-title (:block.temp/ast-title block)
         block (assoc block :block/title content)
@@ -2434,14 +3610,14 @@
                                               (when-not (util/capacitor?)
                                                 (route-handler/redirect-to-page! (:block/uuid block))))
 
-                                            (ldb/journal? block)
+                                            (entity/journal? block)
                                             (.preventDefault e)
 
                                             :else
                                             (let [f (:on-block-content-pointer-down config)]
                                               (if (fn? f)
                                                 (f e)
-                                                (block-content-on-pointer-down e block block-id edit-input-id content config))))))))]
+                                                (block-content-on-pointer-down e edit-block block-id edit-input-id content config))))))))]
     [:div.block-content.inline
      (cond-> {:id (str "block-content-" uuid)
               :key (str "block-content-" uuid)}
@@ -2452,30 +3628,29 @@
       (when (and (> (count content) (state/block-content-max-length (state/get-current-repo)))
                  (not (contains? #{:code} (:logseq.property.node/display-type block))))
         [:div.warning.text-sm
-         "Large block will not be editable or searchable to not slow down the app, please use another editor to edit this block."])
+         (t :block/large-block-warning)])
       [:div.flex.flex-row.justify-between.block-content-inner
        (when-not plugin-slotted?
          [:div.block-head-wrap
           (block-title config block {:*show-query? *show-query?})])
 
-       (task-spent-time-cp block)]
+       (when (task-block? block)
+         (block-status-history/task-spent-time-cp block))]
 
-      (block-content-inner config block ast-body plugin-slotted? collapsed? block-ref-with-title?)
+      (block-content-inner config block ast-body plugin-slotted? collapsed? block-ref-with-title?)]]))
 
-      (case (:block/warning block)
-        :multiple-blocks
-        [:p.warning.text-sm "Full content is not displayed, Logseq doesn't support multiple unordered lists or headings in a block."]
-        nil)]]))
-
-(rum/defc block-refs-count < rum/static
-  [block block-refs-count' *hide-block-refs?]
-  (when (> block-refs-count' 0)
+(hsx/defc block-refs-count
+  [block *hide-block-refs?]
+  (let [bundled (:block.temp/refs-count block)
+        fetched (:value (db-hooks/use-resource-snapshot
+                         (when (and (nil? bundled) (:block/uuid block))
+                           [:block-ref-count (:block/uuid block)])))
+        block-refs-count' (or bundled fetched)]
+    (when (and block-refs-count' (pos? block-refs-count'))
     [:div.h-6
      (shui/button {:variant :ghost
-                   :title "Open block references"
-                   :class (str "px-1 py-0 w-5 h-5 opacity-70 hover:opacity-100" (when (and (util/mobile?)
-                                                                                           (seq (:block/_parent block)))
-                                                                                  " !pr-4"))
+                   :title (t :block/open-block-references)
+                   :class "px-1 py-0 w-5 h-5 opacity-70 hover:opacity-100"
                    :size :sm
                    :on-click (fn [e]
                                (if (gobj/get e "shiftKey")
@@ -2484,17 +3659,28 @@
                                   (:db/id block)
                                   :block-ref)
                                  (swap! *hide-block-refs? not)))}
-                  [:span.text-sm block-refs-count'])]))
+                  [:span.text-sm block-refs-count'])])))
+
+(hsx/defc block-linked-references
+  [block]
+  (let [bundled (:block.temp/refs-count block)
+        fetched (:value (db-hooks/use-resource-snapshot
+                         (when (and (nil? bundled) (:block/uuid block))
+                           [:block-ref-count (:block/uuid block)])))
+        refs-count (or bundled fetched)]
+    (when (and refs-count (pos? refs-count))
+      (when-let [refs-cp (state/get-component :block/linked-references)]
+        [:div.px-4.py-2.border.rounded.my-2.shadow-xs {:style {:margin-left 42}}
+         (refs-cp (:block/uuid block) {})]))))
 
 (defn- edit-block-content
   [config block edit-input-id]
   (let [content (:block/title block)]
     (editor-handler/clear-selection!)
-    (editor-handler/unhighlight-blocks!)
-    (state/set-editing! edit-input-id content block content {:db (db/get-db)
-                                                             :container-id (:container-id config)})))
+    (editor-format/unhighlight-blocks!)
+    (state/set-editing! edit-input-id content block content {:container-id (:container-id config)})))
 
-(rum/defc block-content-with-error
+(hsx/defc block-content-with-error
   [config block edit-input-id block-id *show-query? editor-box custom-block-content]
   (let [[editing? set-editing!] (hooks/use-state false)
         query (:logseq.property/query block)]
@@ -2511,18 +3697,22 @@
           {:on-click (fn []
                        (set-editing! true)
                        (editor-handler/edit-block! query :max {:container-id (:container-id config)}))}
-          "Click to fix query: "
-          (:block/title query)])
+          (t :block/click-to-fix-query (:block/title query))])
        [:div.flex.flex-1.flex-col.w-full.gap-2
-        (ui/block-error "Block Render Error:"
+        (ui/block-error (t :block/render-error)
                         {:content (or (:block/title query)
                                       (:block/title block))
                          :section-attrs
                          {:on-click #(edit-block-content config block edit-input-id)}})])
      (or custom-block-content (block-content config block edit-input-id block-id *show-query?)))))
 
-(rum/defcs ^:large-vars/cleanup-todo block-content-or-editor < rum/reactive
-  [state config {:block/keys [uuid] :as block} {:keys [edit-input-id block-id edit? hide-block-refs-count? refs-count *hide-block-refs? *show-query?]}]
+(defn- video-macro-block?
+  [block]
+  (block-video/contains-video-macro? [(:block.temp/ast-title block)
+                                      (:block.temp/ast-body block)]))
+
+(hsx/defc ^:large-vars/cleanup-todo block-content-or-editor
+  [config {:block/keys [uuid] :as block} {:keys [edit-input-id block-id edit? hide-block-refs-count? *hide-block-refs? *show-query?]}]
   (let [format :markdown
         editor-box (state/get-component :editor/box)
         editor-id (str "editor-" edit-input-id)
@@ -2532,11 +3722,12 @@
                                block-ref/block-ref?)
         named? (some? (:block/name block))
         table? (:table? config)
-        raw-mode-block (state/sub :editor/raw-mode-block)
+        raw-mode-block (rfx/use-sub [:editor/raw-mode-block])
         type-block-editor? (and (contains? #{:code} (:logseq.property.node/display-type block))
                                 (not= (:db/id block) (:db/id raw-mode-block)))
         config (assoc config :block-parent-id block-id)
-        bg-color (pu/lookup block :logseq.property/background-color)]
+        bg-color (pu/lookup block :logseq.property/background-color)
+        video-macro? (video-macro-block? block)]
     [:div.block-content-or-editor-wrap
      (merge
       {:class (util/classnames [{"ls-page-title-container" (:page-title? config)
@@ -2583,12 +3774,12 @@
                                       svg/edit])])
 
                                 (when-not (or (:table? config) (:property? config) (:page-title? config))
-                                  (block-refs-count block refs-count *hide-block-refs?))])
+                                  (block-refs-count block *hide-block-refs?))])
              editor-cp [:div.editor-wrapper.flex.flex-1.w-full
                         {:id editor-id
-                         :class (util/classnames [{:opacity-50 (boolean (or (ldb/built-in? block) (ldb/journal? block)))}])}
+                         :class (util/classnames [{:opacity-50 (boolean (or (ldb/built-in? block) (entity/journal? block)))}])}
                         (ui/catch-error
-                         (ui/block-error "Something wrong in the editor" {})
+                         (ui/block-error (t :sync/something-wrong) {})
                          (editor-box {:block block
                                       :block-id uuid
                                       :block-parent-id block-id
@@ -2597,16 +3788,23 @@
                                      config))]
              show-editor? (and editor-box edit? (not type-block-editor?))]
          (cond
-           (and (ldb/asset? block) (img-audio-video? block))
+           (and (ldb/asset? block) (block-asset/media-asset? block))
            [:div.flex.flex-col.asset-block-wrap.w-full
             (block-content-f {:custom-block-content
                               [:div.flex.flex-1
                                (asset-cp config block)]})
             (if show-editor?
               [:div.mt-1 editor-cp]
-              [:div.text-xs.opacity-60.mt-1.cursor-text
-               {:on-click #(edit-block-content config block edit-input-id)}
+              [:div
+               (assoc block-asset/read-mode-title-attrs
+                      :on-click #(edit-block-content config block edit-input-id))
                (text-block-title (dissoc config :raw-title?) block)])]
+
+           video-macro?
+           [:div.flex.flex-col.video-macro-block-wrap.w-full
+            (block-content-f {})
+            (when show-editor?
+              [:div.mt-1 editor-cp])]
 
            show-editor?
            editor-cp
@@ -2616,132 +3814,25 @@
 
        (when-not (:table-block-title? config)
          [:div.ls-block-right.flex.flex-row.items-center.self-start.gap-1
+          (when-not (or (:block-ref? config) (:table? config) (:gallery-view? config)
+                        (:property? config))
+            (block-sync-conflict/sync-conflicts-warning-button block))
+
           (when-not table?
             [:div.opacity-70.hover:opacity-100
              (block-positioned-properties config block :block-right)])
 
-          (when-not (or (:block-ref? config) (:table? config) (:gallery-view? config)
-                        (:property? config))
-            (when (seq (:block/tags block))
-              (tags-cp (assoc config :block/uuid (:block/uuid block)) block)))])]]]))
+                  (when-not (or (:block-ref? config) (:table? config) (:gallery-view? config)
+                                (:property? config) (:hide-block-tags? config))
+                    (when (seq (:block/tags block))
+                      (tags-cp (assoc config :block/uuid (:block/uuid block)) block)))])]]]))
 
 (defn non-dragging?
   [e]
-  (and (= (gobj/get e "buttons") 1)
+  (and (block-selection/pointer-down?)
        (not (dom/has-class? (gobj/get e "target") "bullet-container"))
        (not (dom/has-class? (gobj/get e "target") "bullet"))
        (not @*dragging?)))
-
-(rum/defc breadcrumb-fragment
-  [config block label opts]
-  [:a {:on-pointer-down (fn [e]
-                          (when (some? (:sidebar-key config)) (util/stop e)))
-       :on-pointer-up
-       (fn [e]
-         (cond
-           (gobj/get e "shiftKey")
-           (do
-             (util/stop e)
-             (state/sidebar-add-block!
-              (state/get-current-repo)
-              (:db/id block)
-              :block-ref))
-
-           (util/atom? (:navigating-block opts))
-           (do
-             (util/stop e)
-             (reset! (:navigating-block opts) (:block/uuid block)))
-
-           (some? (:sidebar-key config))
-           nil
-
-           :else
-           (when-let [uuid (:block/uuid block)]
-             (-> (or (:on-redirect-to-page config) route-handler/redirect-to-page!)
-                 (apply [(str uuid)])))))}
-   label])
-
-(rum/defc breadcrumb-separator
-  []
-  [:span.opacity-50.px-1
-   "/"])
-
-;; "block-id - uuid of the target block of breadcrumb. page uuid is also acceptable"
-(rum/defc breadcrumb-aux < rum/reactive
-  [config repo block-id {:keys [show-page? indent? end-separator? _navigating-block disabled?]
-                         :or {show-page? true}
-                         :as opts}]
-  (let [from-property (when block-id
-                        (:logseq.property/created-from-property (db/entity [:block/uuid block-id])))
-        parents (db/get-block-parents repo block-id {:depth 1000})
-        parents (cond-> (remove nil? (concat parents [from-property]))
-                  (not show-page?)
-                  rest)
-        config (assoc config
-                      :breadcrumb? true
-                      :disable-preview? true)]
-    (when (seq parents)
-      (let [parents-props (doall
-                           (for [{:block/keys [uuid name title] :as block} parents]
-                             (if name
-                               [block (page-cp (cond-> {:disable-preview? true}
-                                                 disabled?
-                                                 (assoc :disable-click? true))
-                                               block) true]
-                               (let [result (block/parse-title-and-body
-                                             uuid
-                                             (get block :block/format :markdown)
-                                             (:block/pre-block? block)
-                                             title)
-                                     ast-body (:block.temp/ast-body result)
-                                     ast-title (:block.temp/ast-title result)
-                                     config (assoc config :block/uuid uuid)]
-                                 [block
-                                  (when ast-title
-                                    (if (seq ast-title)
-                                      (->elem :span (map-inline config ast-title))
-                                      (->elem :div (markup-elements-cp config ast-body))))
-                                  false]))))
-            breadcrumbs (->> parents-props
-                             (map (fn [x]
-                                    (let [[block label page?] x
-                                          label' (if page?
-                                                   label
-                                                   (breadcrumb-fragment config block label opts))]
-                                      (if (:disabled? opts)
-                                        label
-                                        (rum/with-key label' (str (:block/uuid block)))))))
-                             (interpose (breadcrumb-separator)))]
-        (when (seq breadcrumbs)
-          [:div.breadcrumb.block-parents
-           {:class (when (seq breadcrumbs)
-                     (str (when-not (or (:search? config) (:list-view? config))
-                            " my-2")
-                          (when indent?
-                            " ml-4")))}
-           (when (and (false? (:top-level? config))
-                      (seq parents))
-             (breadcrumb-separator))
-           breadcrumbs
-           (when end-separator? (breadcrumb-separator))])))))
-
-(rum/defc breadcrumb
-  [config repo block-id {:keys [_show-page? _indent? _end-separator? _navigating-block _disabled?]
-                         :as opts}]
-  (let [[block set-block!] (hooks/use-state (when (uuid? block-id)
-                                              (db/entity [:block/uuid block-id])))]
-    (hooks/use-effect!
-     (fn []
-       (p/let [block (db-async/<get-block (state/get-current-repo)
-                                          block-id
-                                          {:children? false
-                                           :skip-refresh? true})
-               _ (when-let [id (:db/id block)]
-                   (db-async/<get-block-parents (state/get-current-repo) id 9))]
-         (set-block! block)))
-     [])
-    (when block
-      (breadcrumb-aux config repo block-id opts))))
 
 (defn- block-drag-over
   [event uuid top? block-id *move-to']
@@ -2779,7 +3870,7 @@
       (reset! *dragging-over-block nil)
       (reset! *drag-to-block nil)
       (reset! *move-to' nil)
-      (editor-handler/unhighlight-blocks!)))))
+      (editor-format/unhighlight-blocks!)))))
 
 (defn- block-drag-leave
   [_event *move-to']
@@ -2791,45 +3882,47 @@
   (when-not (dnd-same-block? uuid)
     (util/stop-propagation event)
     (haptics/haptics)
-    (let [block-uuids (state/get-selection-block-ids)
-          lookup-refs (map (fn [id] [:block/uuid id]) block-uuids)
-          selected (db/pull-many (state/get-current-repo) '[*] lookup-refs)
-          blocks (if (seq selected) selected [@*dragging-block])
-          blocks (remove-nils blocks)]
-      (if (seq blocks)
-        ;; dnd block moving in current Logseq instance
-        (do
-          (dnd/move-blocks event blocks target-block original-block @*move-to')
-          (when (util/capacitor?)
-            (state/set-state! :mobile/show-action-bar? false)
-            (state/clear-selection!)))
-        ;; handle DataTransfer
-        (let [data-transfer (.-dataTransfer event)
-              transfer-types (set (js->clj (.-types data-transfer)))]
-          (cond
-            (contains? transfer-types "text/plain")
-            (let [text (.getData data-transfer "text/plain")]
-              (editor-handler/api-insert-new-block!
-               text
-               {:block-uuid uuid
-                :edit-block? false
-                :sibling? (= @*move-to' :sibling)
-                :before? (= @*move-to' :top)}))
-
-            :else
-            (prn ::unhandled-drop-data-transfer-type transfer-types)))))
+    (let [block-uuids (->> (state/get-selection-blocks)
+                           (keep #(or (some-> (dom/attr % "originalblockid") uuid)
+                                      (util/selection-node-block-id %)))
+                           (distinct)
+                           (seq))
+          dragging-block @*dragging-block
+          repo (state/get-current-repo)
+          move-to @*move-to']
+      (p/let [selected (db-async/<get-blocks repo block-uuids {:children? false})
+              blocks (if (seq selected) (keep :block selected) [dragging-block])
+              blocks (remove-nils blocks)]
+        (if (seq blocks)
+          ;; dnd block moving in current Logseq instance
+          (do
+            (dnd/move-blocks event blocks target-block original-block move-to)
+            (when (util/capacitor?)
+              (state/set-state! :mobile/show-action-bar? false)
+              (state/clear-selection!)))
+          ;; handle DataTransfer
+          (block-drop/handle-data-transfer-drop! event uuid target-block move-to))))
     (block-drag-end event *move-to')))
 
-(defonce *block-last-mouse-event (atom nil))
-
 (defn- block-mouse-over
-  [^js e block *control-show? block-id doc-mode?]
-  (let [mouse-moving? (not= (some-> @*block-last-mouse-event (.-clientY)) (.-clientY e))
-        block-dom-node (util/rec-get-node (.-target e) "ls-block")]
+  [^js e block *control-show? block-id doc-mode? selection-block-ids]
+  (let [last-client-y (:client-y @*block-last-mouse-event)
+        client-y (.-clientY e)
+        target (.-target e)
+        block-dom-node (util/rec-get-node target "ls-block")
+        active-selection? (boolean (seq (state/get-selection-blocks)))
+        select? (block-selection/select-on-hover?
+                 {:last-client-y last-client-y
+                  :client-y client-y
+                  :dragging? @*dragging?
+                  :editing-same-block? (= (:block/uuid block)
+                                          (:block/uuid (state/get-edit-block)))
+                  :active-selection? active-selection?
+                  :virtualized? (some? selection-block-ids)})]
+    (remember-block-pointer! e)
     (reset! *control-show? true)
-    (when (and mouse-moving?
-               (not @*dragging?)
-               (not= (:block/uuid block) (:block/uuid (state/get-edit-block))))
+    (when (and (not (comments-area-target? target))
+               select?)
       (.preventDefault e)
       (when-let [parent (gdom/getElement block-id)]
         (let [node (.querySelector parent ".bullet-container")]
@@ -2838,7 +3931,9 @@
       (when (non-dragging? e)
         (when-let [container (gdom/getElement "app-container-wrapper")]
           (dom/add-class! container "blocks-selection-mode"))
-        (editor-handler/highlight-selection-area! block-id block-dom-node {:append? true})))))
+        (editor-handler/highlight-selection-area! block-id block-dom-node
+                                                  {:append? true
+                                                   :block-ids selection-block-ids})))))
 
 (defn- block-mouse-leave
   [*control-show? block-id doc-mode?]
@@ -2850,8 +3945,9 @@
 
 (defn- on-drag-and-mouse-attrs
   [block original-block uuid top? block-id *move-to']
-  (when-not (ldb/journal? block)
-    {:on-drag-enter (fn [event]
+  (when-not (entity/journal? block)
+    {:data-block-drop-target true
+     :on-drag-enter (fn [event]
                       (.preventDefault event))
      :on-drag-over (fn [event]
                      (block-drag-over event uuid top? block-id *move-to'))
@@ -2862,7 +3958,8 @@
      :on-drag-end (fn [event]
                     (doseq [block (or (seq (state/get-selection-blocks)) [(.-target event)])]
                       (dom/remove-class! block "dragging"))
-                    (dom/remove! js/document.body (dom/sel1 "#dragging-ghost-element"))
+                    (when-let [node (dom/sel1 "#dragging-ghost-element")]
+                      (dom/remove! js/document.body node))
                     (block-drag-end event *move-to'))}))
 
 (defn- root-block?
@@ -2871,6 +3968,28 @@
        (util/collapsed? block)
        (= (:id config)
           (str (:block/uuid block)))))
+
+(defn- block-collapsed?
+  "Collapsed state combining transient UI overrides with the persisted flag.
+   Row-level children subscriptions gate on the same predicate so collapsed
+   rows never trigger a [:children] load."
+  [config block temp-collapsed?]
+  (cond
+    (:ignore-block-collapsed? config)
+    false
+
+    (or (:ref? config)
+        (boolean (:custom-query? config))
+        (:view? config)
+        (root-block? config block)
+        (and (or (entity/class? block) (entity/property? block))
+             (:page-title? config)))
+    temp-collapsed?
+
+    :else
+    (if (some? temp-collapsed?)
+      temp-collapsed?
+      (boolean (editor-handler/block-default-collapsed? block config)))))
 
 (defn- build-config
   [config block {:keys [navigating-block navigated?]}]
@@ -2894,16 +4013,31 @@
     (nil? (:level config))
     (assoc :level 0)))
 
+(hsx/defc query-result
+  [config block query-block]
+  (let [query-block-uuid (:block/uuid query-block)
+        current-query-block (db-hooks/use-block query-block-uuid)
+        query (:block/title current-query-block)
+        result (common-util/safe-read-string {:log-error? false} query)
+        advanced-query? (map? result)]
+    (when current-query-block
+      [:div {:style {:padding-left 42}}
+       (query/custom-query (wrap-query-components (assoc config
+                                                    :dsl-query? (not advanced-query?)
+                                                    :cards? (cards-block? block)))
+         (if advanced-query? result {:builder nil
+                                     :query (query-builder-component/sanitize-q query)}))])))
+
 (defn- build-block
-  [config block* {:keys [navigating-block navigated?]}]
-  (let [linked-block (:block/link (db/entity (:db/id block*)))
+  [config block* {:keys [navigated?]}]
+  (let [linked-block (:block/link block*)
         block (cond
                 (or (and (:custom-query? config)
-                         (nil? (first (:block/_parent block*)))
+                         (not (:block.temp/has-children? block*))
                          (not (and (:dsl-query? config)
                                    (string/includes? (:query config) "not"))))
                     navigated?)
-                (db/entity [:block/uuid navigating-block])
+                (or (:navigating-block-entity config) block*)
 
                 (:loop-linked? config)
                 block*
@@ -2913,45 +4047,181 @@
 
                 :else
                 block*)
-        result (or (db/sub-block (:db/id block)) block*)]
+        result block]
     (if linked-block
       [block* result]
       [nil result])))
 
-(rum/defcs ^:large-vars/cleanup-todo block-container-inner-aux < rum/reactive db-mixins/query
-  {:init (fn [state]
-           (let [*ref (atom nil)
-                 [_container-state _repo config block] (:rum/args state)
-                 current-block-page? (= (str (:block/uuid block)) (state/get-current-page))
-                 embed-self? (and (:embed? config)
-                                  (= (:block/uuid block) (:block/uuid (:block config))))
-                 default-hide? (or (not (and current-block-page? (not embed-self?) (state/auto-expand-block-refs?)))
-                                   (= (str (:id config)) (str (:block/uuid block))))
-                 *refs-count (atom nil)]
-             (when-not (or (:view? config) (ldb/page? block))
-               (when-let [id (:db/id block)]
-                 (p/let [count (db-async/<get-block-refs-count (state/get-current-repo) id)]
-                   (reset! *refs-count count))))
-             (assoc state
-                    ::ref *ref
-                    ::hide-block-refs? (atom default-hide?)
-                    ::show-query? (atom false)
-                    ::refs-count *refs-count)))}
-  (mixins/event-mixin
-   (fn [state]
-     (let [*ref (::ref state)]
-                                                                      ;; React doesn't let us directly control passive via onTouchMove
-                                                                      ;; So here we listen `touchmove` on the block node
-       (mixins/listen state @*ref "touchmove" block-handler/on-touch-move))))
-  [state container-state repo config* block {:keys [navigating-block navigated? editing? selected?] :as opts}]
-  (let [*ref (::ref state)
-        *hide-block-refs? (get state ::hide-block-refs?)
-        *show-query? (get state ::show-query?)
-        show-query? (rum/react *show-query?)
-        *refs-count (get state ::refs-count)
-        hide-block-refs? (rum/react *hide-block-refs?)
-        refs-count (rum/react *refs-count)
+(defn- build-block-renderer-children-props
+  [child-uuids]
+  (mapv str child-uuids))
+
+(defn- build-block-renderer-match-context
+  ([block]
+   (build-block-renderer-match-context block false []))
+  ([block include-children? child-uuids]
+   (let [uuid-str (some-> (:block/uuid block) str)
+         page-title (or (some-> (:block/page block) :block/title)
+                      (when (entity/page? block) (:block/title block)))
+                 properties-map (if (:db/id block)
+                                  (->> block
+                                    (keep (fn [[k v]]
+                                            (when (and (qualified-keyword? k)
+                                                       (not= k :logseq.property.class/properties))
+                                              [k v])))
+                                    (into {}))
+                                  (->> (:block/properties block)
+                            (remove (fn [[property-id _]] (= property-id :logseq.property.class/properties)))
+                            (into {})))
+         children (when include-children?
+                    (build-block-renderer-children-props child-uuids))
+         props (cond-> {:blockId uuid-str
+                        :properties (into {} (map (fn [[k v]]
+                                                    [(subs (str k) 1)
+                                                     (plugin-handler/serialize-property-value-for-plugin v)])
+                                               properties-map))}
+                 uuid-str (assoc :uuid uuid-str)
+                 page-title (assoc :page page-title)
+                 (:block/title block) (assoc :content (:block/title block))
+                 (get block :block/format :markdown) (assoc :format (name (get block :block/format :markdown)))
+                 include-children? (assoc :children children))]
+     {:block-id uuid-str
+      :uuid uuid-str
+      :page page-title
+      :content (:block/title block)
+      :format (some-> (get block :block/format :markdown) name)
+      :properties-map properties-map
+      :props (clj->js props)})))
+
+(defn- block-renderer-supported-view?
+  [{:keys [sidebar?]} property? table?]
+  (and (not sidebar?)
+    (not property?)
+    (not table?)))
+
+(defn- block-renderer-display-mode
+  [{:keys [matched-block-renderer use-plugin-renderer? editing? plugin-renderer-error?]}]
+  (if (and matched-block-renderer use-plugin-renderer? (not editing?) (not plugin-renderer-error?))
+    :plugin
+    :outline))
+
+(defn- show-block-renderer-plugin-toggle?
+  [display-mode {:keys [matched-block-renderer editing?]}]
+  (boolean (and matched-block-renderer (not editing?) (= :outline display-mode))))
+
+(defn- show-block-renderer-outline-toggle?
+  [display-mode]
+  (= :plugin display-mode))
+
+(hsx/defc setup-plugin-renderer-effects!
+  [editing? switch-to-plugin-renderer!]
+  (let [*previous-editing? (hooks/use-ref editing?)]
+    (hooks/use-effect!
+      (fn []
+        (let [previous-editing? (.-current *previous-editing?)]
+          (when (and previous-editing? (not editing?))
+            (switch-to-plugin-renderer!))
+          (set! (.-current *previous-editing?) editing?))
+        (fn []))
+      [editing?])
+    [:<>]))
+
+(defn- block-renderer-hides-outline-children?
+  [display-mode {:keys [matched-block-renderer]}]
+  (boolean (and (= :plugin display-mode)
+             (true? (:include-children matched-block-renderer)))))
+
+(defn- block-renderer-outline-view
+  [config block child-uuids uuid title table? property? edit-input-id editing? *hide-block-refs? *show-query? page-icon block-id collapsed?]
+  [:div.flex.flex-col.w-full
+   [:div.block-main-content.flex.flex-row.gap-2
+    (when page-icon
+      page-icon)
+
+    [:div.flex.flex-col.w-full
+     (let [comments-area? (comments-model/comments-area? block)
+           parsed-block (merge block (block/parse-title-and-body uuid (get block :block/format :markdown) title))
+           hide-block-refs-count? (or (and (:embed? config)
+                                        (= (:block/uuid parsed-block) (:embed-id config)))
+                                    table?)]
+       (if comments-area?
+         (block-comments/comments-area-view
+          config
+          block
+          child-uuids
+          collapsed?
+          *hide-block-refs?
+          *show-query?
+          {:block-content-or-editor block-content-or-editor
+           :block-reactions block-reaction/block-reactions}
+          {})
+         (block-content-or-editor config
+           parsed-block
+           {:edit-input-id edit-input-id
+            :block-id block-id
+            :edit? editing?
+            :*hide-block-refs? *hide-block-refs?
+            :hide-block-refs-count? hide-block-refs-count?
+            :*show-query? *show-query?})))]]
+
+   (when (and (not collapsed?)
+              (not (or table? property?))
+              (not (:page-title? config))
+              (not (:library? config)))
+     (block-positioned-properties config block :block-below))
+
+   (when-not (or (:table? config) (:property? config))
+     (block-reaction/block-reactions block))])
+
+(hsx/defc block-renderer-error-boundary
+  [{:keys [on-error fallback-view]} view]
+  (ui/error-boundary
+   {:fallback (constantly fallback-view)
+    :onError (fn [error _component-stack _event-id]
+               (when on-error
+                 (on-error error)))}
+   view))
+
+(hsx/defc ^:large-vars/cleanup-todo block-container-inner-aux
+  [container-state repo config* block {:keys [child-uuids editing? navigated? navigating-block
+                                              render-children selected?]
+                                       :as opts}]
+  (let [current-block-page? (= (str (:block/uuid block)) (state/get-current-page))
+        embed-self? (and (:embed? config*)
+                         (= (:block/uuid block) (:block/uuid (:block config*))))
+        default-hide? (or (not (and current-block-page? (not embed-self?) (state/auto-expand-block-refs?)))
+                          (= (str (:id config*)) (str (:block/uuid block))))
+        *ref (hooks/use-memo #(atom nil) [])
+        *hide-block-refs? (hooks/use-memo #(atom default-hide?) [])
+        *show-query? (hooks/use-memo #(atom false) [])
+        *plugin-renderer-error? (hooks/use-memo #(atom false) [])
+        *use-plugin-renderer? (hooks/use-memo #(atom true) [])
+        [show-query?] (hooks/use-atom *show-query?)
+        [plugin-renderer-error?] (hooks/use-atom *plugin-renderer-error?)
+        [use-plugin-renderer?] (hooks/use-atom *use-plugin-renderer?)
+        [hide-block-refs?] (hooks/use-atom *hide-block-refs?)
+        _ (hooks/use-effect!
+           (fn []
+             ;; Mobile swipe handling calls preventDefault, so avoid registering
+             ;; the active touchmove listener on desktop blocks.
+             (when (or (util/mobile?) (mobile-util/native-platform?))
+               (when-let [node @*ref]
+                 (.addEventListener node "touchmove" block-handler/on-touch-move)
+                 #(.removeEventListener node "touchmove" block-handler/on-touch-move))))
+           [])
+        switch-to-plugin-renderer! (fn []
+                                     (reset! *plugin-renderer-error? false)
+                                     (reset! *use-plugin-renderer? true))
+        switch-to-outline-view! (fn []
+                                  (reset! *plugin-renderer-error? false)
+                                  (reset! *use-plugin-renderer? false))
+        set-plugin-renderer-error! #(reset! *plugin-renderer-error? %)
         [original-block block] (build-block config* block {:navigating-block navigating-block :navigated? navigated?})
+        _mounted-block-effect (hooks/use-layout-effect!
+                               (fn []
+                                 (when-let [node @*ref]
+                                   (gobj/set node "__logseqBlock" block)))
+                               [block])
         config* (if original-block
                   (assoc config* :original-block original-block)
                   config*)
@@ -2961,22 +4231,16 @@
         table? (:table? config*)
         property? (:property? config*)
         custom-query? (boolean (:custom-query? config*))
-        ref-or-custom-query? (or ref? custom-query?)
         *navigating-block (get container-state ::navigating-block)
-        {:block/keys [uuid pre-block? title]} block
+        {:block/keys [uuid title]} block
         config (build-config config* block {:navigated? navigated? :navigating-block navigating-block})
         level (:level config)
         *control-show? (get container-state ::control-show?)
-        db-collapsed? (util/collapsed? block)
-        collapsed? (cond
-                     (or ref-or-custom-query?
-                         (:view? config)
-                         (root-block? config block)
-                         (and (or (ldb/class? block) (ldb/property? block)) (:page-title? config)))
-                     (state/sub-block-collapsed uuid)
-
-                     :else
-                     db-collapsed?)
+        temp-collapsed? (rfx/use-sub [:ui/collapsed-blocks
+                                      (state/get-current-repo)
+                                      (state/resolve-container-id container-id)
+                                      uuid])
+        collapsed? (block-collapsed? config block temp-collapsed?)
         config (assoc config :collapsed? collapsed?)
         breadcrumb-show? (:breadcrumb-show? config)
         doc-mode? (:document/mode? config)
@@ -2984,22 +4248,26 @@
         page-embed? (:page-embed? config)
         reference? (:reference? config)
         block-id (str "ls-block-" uuid)
-        has-child? (first (:block/_parent (db/entity (:db/id block))))
+        has-child? (boolean (or (seq child-uuids)
+                                (:block.temp/has-children? block)))
         top? (:top? config)
         original-block (:original-block config)
         attrs (on-drag-and-mouse-attrs block original-block uuid top? block-id *move-to)
         own-number-list? (:own-order-number-list? config)
         order-list? (boolean own-number-list?)
-        children (ldb/get-children block)
+        comments-area? (comments-model/comments-area? block)
+        inline-thread (rfx/use-sub [:comments/inline-thread])
+        inline-comment-thread-uuid (when-not comments-area?
+                                     (selected-inline-comment-thread-uuid inline-thread uuid))
         page-icon (when (:page-title? config)
-                    (let [icon' (get block (pu/get-pid :logseq.property/icon))]
-                      (when-let [icon (and (ldb/page? block)
+                    (let [icon' (get block :logseq.property/icon)]
+                      (when-let [icon (and (entity/page? block)
                                            (or icon'
                                                (some :logseq.property/icon (:block/tags block))
-                                               (when (ldb/class? block)
+                                               (when (entity/class? block)
                                                  {:type :tabler-icon
                                                   :id "hash"})
-                                               (when (ldb/property? block)
+                                               (when (entity/property? block)
                                                  {:type :tabler-icon
                                                   :id "letter-p"})))]
                         [:div.ls-page-icon.flex.self-start
@@ -3008,46 +4276,97 @@
                                                                    (if icon
                                                                      (db-property-handler/set-block-property!
                                                                       (:db/id block)
-                                                                      (pu/get-pid :logseq.property/icon)
+                                                                      :logseq.property/icon
                                                                       (select-keys icon [:id :type :color]))
                                                                      ;; del
                                                                      (db-property-handler/remove-block-property!
                                                                       (:db/id block)
-                                                                      (pu/get-pid :logseq.property/icon))))
+                                                                      :logseq.property/icon)))
                                                       :del-btn? (boolean icon')
                                                       :icon-props {:style {:width "1lh"
                                                                            :height "1lh"
                                                                            :font-size (cond
                                                                                         (and (util/mobile?) (:page-title? config)) 24
                                                                                         (:page-title? config) 38
-                                                                                        :else 18)}}})])))]
+                                                                                        :else 18)}}})])))
+        ;; --- block renderer (full-block plugin replacement) ---
+        block-renderer-base-match-context
+        (when (and config/lsp-enabled?
+                   (plugin-handler/any-block-renderers?)
+                   (block-renderer-supported-view? config property? table?))
+          (build-block-renderer-match-context block false child-uuids))
+        matched-block-renderer
+        (when (and (:props block-renderer-base-match-context) (not editing?))
+          (plugin-handler/get-matched-block-renderer block-renderer-base-match-context))
+        block-renderer-match-context
+        (if (true? (:include-children matched-block-renderer))
+          (build-block-renderer-match-context block true child-uuids)
+          block-renderer-base-match-context)
+        block-renderer-props-js (:props block-renderer-match-context)
+        renderer-display-mode
+        (block-renderer-display-mode {:matched-block-renderer matched-block-renderer
+                                      :use-plugin-renderer? use-plugin-renderer?
+                                      :editing? editing?
+                                      :plugin-renderer-error? plugin-renderer-error?})
+        switch-to-plugin-renderer-title
+        (t (if plugin-renderer-error?
+             :block/retry-plugin-renderer
+             :block/switch-to-plugin-renderer))
+        switch-to-outline-view-title (t :block/switch-to-outline-view)
+        outline-view-cp
+        [:div.flex.flex-col.w-full
+         (block-renderer-outline-view config block child-uuids uuid title table? property? edit-input-id editing? *hide-block-refs? *show-query? page-icon block-id collapsed?)
+         (when (show-block-renderer-plugin-toggle?
+                renderer-display-mode
+                {:matched-block-renderer matched-block-renderer
+                 :editing? editing?})
+           (shui/button
+             {:variant :ghost
+              :size :icon
+              :class "self-start h-5 w-5 opacity-20 hover:opacity-70"
+              :title switch-to-plugin-renderer-title
+              :aria-label switch-to-plugin-renderer-title
+              :on-pointer-down util/stop
+              :on-click (fn [e]
+                          (util/stop e)
+                          (switch-to-plugin-renderer!))}
+             (shui/tabler-icon "puzzle-piece" {:size 13})))]]
+
     [:div.ls-block.swipe-item
      (cond->
-      {:id (str "ls-block-"
-                ;; container-id "-"
-                uuid)
-       :blockid (str uuid)
-       :containerid container-id
-       :data-is-property (ldb/property? block)
-       :ref #(when (nil? @*ref) (reset! *ref %))
-       :data-collapsed (and collapsed? has-child?)
-       :class (str (when selected? "selected")
-                   (when pre-block? " pre-block")
-                   (when order-list? " is-order-list")
-                   (when (string/blank? title) " is-blank")
-                   (when original-block " embed-block"))
-       :haschild (str (boolean has-child?))
-       :on-touch-start (fn [event uuid]
-                         (when-not (or @*dragging? (state/editing?))
-                           (block-handler/on-touch-start event uuid)))
-       :on-touch-end (fn [event]
-                       (when-not @*dragging?
-                         (block-handler/on-touch-end event))
-                       (reset! *dragging? false))
-       :on-touch-cancel (fn [e]
-                          (block-handler/on-touch-cancel e))}
+       {:id (str "ls-block-"
+                 ;; container-id "-"
+                 uuid)
+        :blockid (str uuid)
+        :containerid container-id
+        :data-is-property (entity/property? block)
+        :data-comments-area comments-area?
+        :data-comment-item (comments-model/comment-block? block)
+        :data-block-title (:block/title block)
+        :data-block-format (name (get block :block/format :markdown))
+        :data-db-collapsable (boolean (editor-handler/db-collapsable? block))
+        :ref #(when (nil? @*ref) (reset! *ref %))
+        :data-collapsed (and collapsed? has-child?)
+        :class (str (when selected? "selected")
+                    (when (ldb/recycled? block) " line-through opacity-70")
+                    (when order-list? " is-order-list")
+                    (when comments-area? " is-comments-area")
+                    (when (string/blank? title) " is-blank")
+                    (when original-block " embed-block"))
+        :haschild (str has-child?)
+        :on-touch-start (fn [event uuid]
+                          (when-not (or @*dragging? (state/editing?))
+                            (block-handler/on-touch-start event uuid)))
+        :on-touch-end (fn [event]
+                        (when-not @*dragging?
+                          (block-handler/on-touch-end event))
+                        (reset! *dragging? false))
+        :on-touch-cancel (fn [e]
+                           (block-handler/on-touch-cancel e))}
 
-       (and (util/capacitor?) (not (ldb/page? block)))
+       (and (util/capacitor?)
+            (not (entity/page? block))
+            (not (comments-model/comment-block? block)))
        (assoc
         :draggable true
         :on-drag-start
@@ -3061,12 +4380,12 @@
                             (let [element (dom/create-element "div")]
                               (-> element
                                   (dom/set-attr! "id" "dragging-ghost-element")
-                                  (dom/set-text! (str "Moving " (count blocks) " blocks"))
+                                  (dom/set-text! (t :editor/moving-blocks-count (count blocks)))
                                   (dom/set-class! "p-2 rounded text-sm"))
                               element))]
               (doseq [block blocks]
                 (dom/add-class! block "dragging"))
-              (on-drag-start event block block-id)
+              (on-drag-start event (or (:original-block config) block) block-id)
               (when element
                 (dom/append! js/document.body element)
                 (dnd/set-drag-image! event element (/ (.-offsetWidth target) 2) (/ (.-offsetHeight target) 2)))))))
@@ -3093,9 +4412,10 @@
        (assoc :data-query true))
 
      (when (and ref? breadcrumb-show? (not (or table? property?)))
-       (breadcrumb config repo uuid {:show-page? false
+       (block-breadcrumb/breadcrumb config repo uuid {:show-page? false
                                      :indent? true
-                                     :navigating-block *navigating-block}))
+                                     :navigating-block *navigating-block
+                                     :block block}))
 
      ;; only render this for the first block in each container
      (when (and top? (not (or table? property?)))
@@ -3103,218 +4423,242 @@
 
      (when-not (:hide-title? config)
        [:div.block-main-container.flex.flex-row.gap-1
-        {:style (when (:page-title? config)
+        {:class (when (:page-title? config) "is-page-title-row")
+         :style (when (:page-title? config)
                   {:margin-left (cond
-                                  (util/mobile?) 0
+                                  (util/capacitor?) 0
                                   page-icon -36
                                   :else -30)})
-         :data-has-heading (some-> block (pu/lookup :logseq.property/heading))
+         :data-has-heading (block-heading-level block level)
          :on-mouse-enter (fn [e]
-                           (block-mouse-over e block *control-show? block-id doc-mode?))
+                           (block-mouse-over e block *control-show? block-id doc-mode?
+                                             (:selection/block-ids config)))
          :on-mouse-move (fn [e]
-                          (reset! *block-last-mouse-event e))
+                          (remember-block-pointer! e))
          :on-mouse-leave (fn [_e]
                            (block-mouse-leave *control-show? block-id doc-mode?))}
 
-        (when (and (not property?) (not (:table-block-title? config)))
+        (when (and (not property?) (not (:table-block-title? config)) (not (:hide-block-control? config)))
           (let [edit? (or editing?
                           (= uuid (:block/uuid (state/get-edit-block))))]
-            (block-control (assoc config :hide-bullet? (:page-title? config))
-                           block
-                           (merge opts
-                                  {:uuid uuid
-                                   :block-id block-id
-                                   :collapsed? collapsed?
-                                   :*control-show? *control-show?
-                                   :edit? edit?}))))
-
-        [:div.flex.flex-col.w-full
-         [:div.block-main-content.flex.flex-row.gap-2
-          (when page-icon
-            page-icon)
-
-          ;; Not embed self
-          [:div.flex.flex-col.w-full
-           (let [block (merge block (block/parse-title-and-body uuid (get block :block/format :markdown) pre-block? title))
-                 hide-block-refs-count? (or (and (:embed? config)
-                                                 (= (:block/uuid block) (:embed-id config)))
-                                            table?)]
-             (block-content-or-editor config
+            (subscribed-block-control (assoc config :hide-bullet? (:page-title? config))
                                       block
-                                      {:edit-input-id edit-input-id
-                                       :block-id block-id
-                                       :edit? editing?
-                                       :refs-count refs-count
-                                       :*hide-block-refs? *hide-block-refs?
-                                       :hide-block-refs-count? hide-block-refs-count?
-                                       :*show-query? *show-query?}))]]
+                                      (merge opts
+                                             {:uuid uuid
+                                              :block-id block-id
+                                              :collapsed? collapsed?
+                                              :*control-show? *control-show?
+                                              :edit? edit?}))))
 
-         (when (and (not collapsed?) (not (or table? property?)))
-           (block-positioned-properties config block :block-below))]])
+        (if (= :plugin renderer-display-mode)
+          ;; --- Plugin renderer: full-block replacement ---
+          [:div.block-renderer-container.flex.flex-col.w-full
+           (when (show-block-renderer-outline-toggle? renderer-display-mode)
+             [:div.block-renderer-action-bar
+              (shui/button
+                {:variant :outline
+                 :class "block-renderer-action-btn h-6 w-6"
+                 :title switch-to-outline-view-title
+                 :aria-label switch-to-outline-view-title
+                 :on-pointer-down util/stop
+                 :on-click (fn [e]
+                             (util/stop e)
+                             (switch-to-outline-view!))}
+                (shui/tabler-icon "list" {:size 13}))])
+           [:div.ls-block-plugin-renderer
+            ^{:key (str "block-renderer-" (:key matched-block-renderer) "-" uuid)}
+            [block-renderer-error-boundary
+             {:on-error (fn [_error]
+                          (set-plugin-renderer-error! true))
+              :fallback-view outline-view-cp}
+             (when-some [renderer (:render matched-block-renderer)]
+               (react-core/createElement renderer block-renderer-props-js))]]]
+
+          ;; --- Original outline ---
+          outline-view-cp)
+
+        (when (and (not comments-area?)
+                   (not (comments-model/protected-comment-block? block))
+                   (not table?)
+                   (not property?))
+          (block-comment-thread-button uuid))])
+
+     (when inline-comment-thread-uuid
+       [:div.ls-inline-comments
+        (when-not (:page-title? config)
+          {:class "ls-block-content-indent"})
+        (subscribed-comment-area
+         (assoc config :container-id (comments-model/inline-comment-container-id (:container-id config)))
+         inline-comment-thread-uuid
+         *hide-block-refs?
+         *show-query?
+         {:block-content-or-editor block-content-or-editor
+          :block-reactions block-reaction/block-reactions}
+         {:focus-editor? true
+          :inline? true})])
 
      (when (and (not (:library? config))
                 (or (:tag-dialog? config)
                     (and
                      (not collapsed?)
                      (not (or table? property?)))))
-       [:div (when-not (:page-title? config) {:style {:padding-left (if (util/mobile?) 12 45)}})
-        (db-properties-cp config block {:in-block-container? true})])
+       [:div (when-not (:page-title? config) {:class "ls-block-content-indent"})
+        (db-properties-cp config block {:in-block-container? true
+                                        :skip-bidirectional-properties? (:page-title? config)})])
 
      (when (and show-query? (not (:table? config)))
-       (let [query? (ldb/class-instance? (entity-plus/entity-memoized (db/get-db) :logseq.class/Query) block)
+       (let [query? (query-block? block)
              query (:logseq.property/query block)
              advanced-query? (and query? (= :code (:logseq.property.node/display-type query)))]
          [:div.ml-6.my-1
           (if advanced-query?
             (src-cp (assoc config :code-block query) {:language "clojure"})
             [:div
-             [:div.opacity-75.ml-5.text-sm.mb-1 "Set query:"]
+             [:div.opacity-75.ml-5.text-sm.mb-1 (t :block/set-query-label)]
              (block-container config query)])]))
 
      (when (and (not (or (:table? config) (:property? config)))
                 (not hide-block-refs?)
-                (> refs-count 0)
                 (not (:page-title? config)))
-       (when-let [refs-cp (state/get-component :block/linked-references)]
-         [:div.px-4.py-2.border.rounded.my-2.shadow-xs {:style {:margin-left 42}}
-          (refs-cp block {})]))
+       (block-linked-references block))
 
      (when (and (not collapsed?) (not (or table? property?))
-                (ldb/class-instance? (entity-plus/entity-memoized (db/get-db) :logseq.class/Query) block))
-       (let [query-block (:logseq.property/query (db/entity (:db/id block)))
-             query-block (if query-block (db/sub-block (:db/id query-block)) query-block)
-             query (:block/title query-block)
-             result (common-util/safe-read-string {:log-error? false} query)
-             advanced-query? (map? result)]
+                (query-block? block))
+       (let [query-block (:logseq.property/query block)]
          (when query-block
-           [:div {:style {:padding-left 42}}
-            (query/custom-query (wrap-query-components (assoc config
-                                                              :dsl-query? (not advanced-query?)
-                                                              :cards? (ldb/class-instance? (entity-plus/entity-memoized
-                                                                                            (db/get-db)
-                                                                                            :logseq.class/Cards) block)))
-                                (if advanced-query? result {:builder nil
-                                                            :query (query-builder-component/sanitize-q query)}))])))
+           (query-result config block query-block))))
 
-     (when-not (or (:hide-children? config) table? property?)
+     (when-not (or (:hide-children? config)
+                   (entity/leaf-property-value? block)
+                   table?
+                   property?
+                   comments-area?
+                   (block-renderer-hides-outline-children?
+                    renderer-display-mode
+                    {:matched-block-renderer matched-block-renderer}))
        (let [config' (-> (update config :level inc)
                          (dissoc :original-block :data))]
-         (block-children config' block children collapsed?)))
+         (block-children config' block child-uuids collapsed? render-children)))
 
      (when-not (or table? property?)
-       (dnd-separator-wrapper block block-id false))]))
+       (dnd-separator-wrapper block block-id false))
 
-(rum/defc block-container-inner
+     (when config/lsp-enabled?
+       (setup-plugin-renderer-effects! editing? switch-to-plugin-renderer!))]))
+
+(defn- same-block-revision?
+  [previous-block next-block]
+  (and (= (:block/uuid previous-block) (:block/uuid next-block))
+       (= (:block/tx-id previous-block) (:block/tx-id next-block))))
+
+(hsx/defc block-container-inner
   [container-state repo config* block opts]
   (let [container-id (:container-id config*)
         block-id (:block/uuid block)
-        v1 (state/sub-editing? [container-id block-id])
-        v2 (state/sub-editing? [:unknown-container block-id])
-        selected? (state/sub-block-selected? block-id)
+        v1 (boolean (rfx/use-sub [:editor/editing? [container-id block-id]]))
+        v2 (boolean (rfx/use-sub [:editor/editing? [:unknown-container block-id]]))
+        selected? (rfx/use-sub [:selection/block-selected? block-id])
         editing? (or v1 v2)]
-    (block-container-inner-aux container-state repo config* block (assoc opts
-                                                                         :editing? editing?
-                                                                         :selected? selected?))))
-
-(defn- block-changed?
-  [old-block new-block]
-  (not= (:block/tx-id old-block) (:block/tx-id new-block)))
-
-(defn- config-block-should-update?
-  [old-state new-state]
-  (let [config-compare-keys [:show-cloze? :hide-children? :own-order-list-type :own-order-list-index :original-block :edit? :hide-bullet? :ref-matched-children-ids]
-        b1 (second (:rum/args old-state))
-        b2 (second (:rum/args new-state))
-        result (or
-                (block-changed? b1 b2)
-                ;; config changed
-                (not= (select-keys (first (:rum/args old-state)) config-compare-keys)
-                      (select-keys (first (:rum/args new-state)) config-compare-keys)))]
-    (boolean result)))
+    (block-container-inner-aux
+     container-state repo config* block
+     (assoc opts
+            :editing? editing?
+            :selected? selected?))))
 
 (defn- set-collapsed-block!
-  [block-id v]
+  [block-id v container-id]
   (if (false? v)
-    (editor-handler/expand-block! block-id {:skip-db-collpsing? true})
-    (state/set-collapsed-block! block-id v)))
+    (do
+      (editor-handler/expand-block! block-id {:skip-db-collpsing? true
+                                              :container-id container-id})
+      (state/set-collapsed-block! block-id v container-id))
+    (state/set-collapsed-block! block-id v container-id)))
 
-(rum/defcs loaded-block-container < rum/reactive db-mixins/query
-  (rum/local false ::show-block-left-menu?)
-  (rum/local false ::show-block-right-menu?)
-  {:should-update config-block-should-update?}
-  {:init (fn [state]
-           (let [[config block] (:rum/args state)
-                 block-id (:block/uuid block)
-                 linked-block? (or (:block/link block)
-                                   (:original-block config))]
-             (when-not (:property-block? config)
-               (cond
-                 (and (:page-title? config) (or (ldb/class? block) (ldb/property? block)) (not config/publishing?))
-                 (let [collapsed? (state/get-block-collapsed block-id)]
-                   (set-collapsed-block! block-id (if (some? collapsed?) collapsed? true)))
+(defn- generated-container-id-key
+  [config block]
+  [:block-container-inner
+   (:container-id config)
+   (:id config)
+   (:db/id config)
+   (:page-name config)
+   (:sidebar? config)
+   (:embed? config)
+   (:custom-query? config)
+   (:table? config)
+   (:block? config)
+   (:ref? config)
+   (:view? config)
+   (:block/uuid block)
+   (some-> (:original-block config) :block/uuid)])
 
-                 (root-block? config block)
-                 (set-collapsed-block! block-id false)
+(defn- resolve-block-container-id
+  [config block linked-block?]
+  (if (and (:container-id config) (not linked-block?))
+    (:container-id config)
+    (state/get-container-id (generated-container-id-key config block))))
 
-                 (or (:view? config) (:ref? config) (:custom-query? config))
-                 (set-collapsed-block! block-id
-                                       (boolean (editor-handler/block-default-collapsed? block config)))
-
-                 :else
-                 nil))
-             (cond->
-              (assoc state
-                     ::control-show? (atom false)
-                     ::navigating-block (atom (:block/uuid block)))
-               (or linked-block? (nil? (:container-id config)))
-               (assoc ::container-id (state/get-next-container-id)))))
-   :will-unmount (fn [state]
-                                                     ;; restore root block's collapsed state
-                   (let [[config block] (:rum/args state)
-                         block-id (:block/uuid block)]
-                     (when (root-block? config block)
-                       (set-collapsed-block! block-id nil)))
-                   state)}
-  [state config block & {:as opts}]
+(hsx/defc loaded-block-container-inner
+  [config block & {:as opts}]
   (let [repo (state/get-current-repo)
-        *navigating-block (get state ::navigating-block)
-        navigating-block (rum/react *navigating-block)
+        linked-block? (or (:block/link block)
+                          (:original-block config))
+        container-id (hooks/use-memo
+                      #(resolve-block-container-id config block linked-block?)
+                      [(:container-id config)
+                       (:block/uuid block)
+                       (some-> (:original-block config) :block/uuid)
+                       linked-block?])
+        *control-show? (hooks/use-memo #(atom false) [])
+        *navigating-block (hooks/use-memo #(atom (:block/uuid block)) [(:block/uuid block)])
+        [navigating-block] (hooks/use-atom *navigating-block)
+        _ (hooks/use-effect!
+           (fn []
+             (let [block-id (:block/uuid block)]
+               (when-not (:property-block? config)
+                 (cond
+                   (and (:page-title? config) (or (entity/class? block) (entity/property? block)) (not config/publishing?))
+                   (let [collapsed? (state/get-block-collapsed block-id container-id)]
+                     (set-collapsed-block! block-id (if (some? collapsed?) collapsed? true) container-id))
+
+                   (root-block? config block)
+                   (set-collapsed-block! block-id false container-id)
+
+                   (or (:view? config) (:ref? config) (:custom-query? config))
+                   (set-collapsed-block! block-id
+                                         (boolean (editor-handler/block-default-collapsed? block config))
+                                         container-id)
+
+                   :else
+                   nil))
+               #(when (root-block? config block)
+                  (set-collapsed-block! block-id nil container-id))))
+           [])
         navigated? (and (not= (:block/uuid block) navigating-block) navigating-block)
         config' (->
-                 (if-let [container-id (::container-id state)]
-                   (assoc config :container-id container-id)
-                   config)
+                 (assoc config :container-id container-id)
                  (assoc :block/uuid (:block/uuid block)))]
     (when (:block/uuid block)
-      (rum/with-key
-        (block-container-inner state repo config' block
-                               (merge
-                                opts
-                                {:navigating-block navigating-block :navigated? navigated?}))
-        (str "block-inner-"
-             (:container-id config)
-             "-"
-             (:block/uuid block))))))
+      ^{:key (str "block-inner-" (:container-id config) "-" (:block/uuid block))}
+      [block-container-inner {::control-show? *control-show?
+                              ::navigating-block *navigating-block}
+       repo config' block
+       (merge
+        opts
+        {:navigating-block navigating-block :navigated? navigated?})])))
 
-(rum/defc block-container
-  [config block* & {:as opts}]
-  (let [[block set-block!] (hooks/use-state block*)
-        id (or (:db/id block*) (:block/uuid block*))]
-    (when-not (or (:page-title? config)
-                  (:view? config))
-      (hooks/use-effect!
-       (fn []
-         (p/let [block (db-async/<get-block (state/get-current-repo)
-                                            id
-                                            {:children? (not
-                                                         (if-some [result (state/get-block-collapsed (:block/uuid block))]
-                                                           result
-                                                           (:block/collapsed? block)))
-                                             :skip-refresh? false})]
-           (set-block! block)))
-       []))
-    (when (or (:view? config) (:block/title block))
-      (loaded-block-container config block opts))))
+(defn- unloaded-block-placeholder
+  []
+  (react-core/createElement "div" #js {:style #js {:minHeight 28}}))
+
+(declare subscribed-block-row)
+
+(hsx/defc block-container
+  [config block & {:as opts}]
+  (let [block-uuid (if (uuid? block) block (:block/uuid block))]
+    (when block-uuid
+      ;; An embedded block render (view row, query result, property value, ...)
+      ;; is its own container, not the standalone page outliner.
+      (subscribed-block-row (dissoc config :virtualize?) block-uuid opts))))
 
 (defn divide-lists
   [[f & l]]
@@ -3439,55 +4783,26 @@
        tb-col-groups
        (cons head groups)))]))
 
-(defn logbook-cp
-  [log]
-  (let [clocks (filter #(string/starts-with? % "CLOCK:") log)
-        clocks (reverse (sort-by str clocks))]
-    ;; TODO: display states change log
-    ; states (filter #(not (string/starts-with? % "CLOCK:")) log)
-
-    (when (seq clocks)
-      (let [tr (fn [elm cols] (->elem :tr
-                                      (mapv (fn [col] (->elem elm col)) cols)))
-            head [:thead.overflow-x-scroll (tr :th.py-0 ["Type" "Start" "End" "Span"])]
-            clock-tbody (->elem
-                         :tbody.overflow-scroll.sm:overflow-auto
-                         (mapv (fn [clock]
-                                 (let [cols (->> (string/split clock #": |--|=>")
-                                                 (map string/trim))]
-                                   (mapv #(tr :td.py-0 %) [cols])))
-                               clocks))]
-        [:div.overflow-x-scroll.sm:overflow-auto
-         (->elem
-          :table.m-0
-          {:class "logbook-table"
-           :border 0
-           :style {:width "max-content"}
-           :cell-spacing 15}
-          (cons head [clock-tbody]))]))))
-
 (defn map-inline
   [config col]
   (map #(inline config %) col))
 
-(rum/defc inline-title
+(hsx/defc inline-title
   [config title]
   (map-inline config
               (gp-mldoc/inline->edn title
                                     (mldoc/get-default-config :markdown))))
 
-(declare ->hiccup)
-
 (defn- get-code-mode-by-lang
   [lang]
   (some (fn [m] (when (= (.-name m) lang) (.-mode m))) js/window.CodeMirror.modeInfo))
 
-(rum/defc src-lang-picker
+(hsx/defc src-lang-picker
   [block on-select!]
   (when-let [langs (map (fn [m] (.-name m)) js/window.CodeMirror.modeInfo)]
     (let [options (map (fn [lang] {:label lang :value lang}) langs)]
       (select/select {:items options
-                      :input-default-placeholder "Choose language"
+                      :input-default-placeholder (t :editor/code-language-placeholder)
                       :on-chosen
                       (fn [chosen _ _ e]
                         (let [lang (:value chosen)]
@@ -3496,10 +4811,11 @@
                             (on-select! lang e)))
                         (shui/popup-hide!))}))))
 
-(rum/defc src-cp < rum/static
+(hsx/defc src-cp
   [config options]
   (let [block (or (:code-block config) (:block config))
         container-id (:container-id config)
+        editor-id (hooks/use-memo #(str (random-uuid)) [(:block/uuid block)])
         *mode-ref (hooks/use-ref nil)
         *actions-ref (hooks/use-ref nil)]
 
@@ -3541,11 +4857,15 @@
                                                                          (.setOption cm "mode" mode)
                                                                          (throw (ex-info "code mode not found"
                                                                                          {:lang lang})))
-                                                                       (db/transact! [(ldb/kv :logseq.kv/latest-code-lang lang)])
-                                                                       (db-property-handler/set-block-property!
-                                                                        (:db/id block) :logseq.property.code/lang lang))))
+                                                                      (state/<invoke-db-worker :thread-api/transact
+                                                                                               (state/get-current-repo)
+                                                                                               [(ldb/kv :logseq.kv/latest-code-lang lang)]
+                                                                                               nil
+                                                                                               nil)
+                                                                      (db-property-handler/set-block-property!
+                                                                       (:db/id block) :logseq.property.code/lang lang))))
                                                  {:align :end})))}
-                (or language "Choose language")
+                (or language (t :editor/code-language-placeholder))
                 (ui/icon "chevron-down"))
                (shui/button
                 {:variant :text
@@ -3554,10 +4874,10 @@
                              (util/stop-propagation e)
                              (when-let [^js cm (util/get-cm-instance (util/rec-get-node (.-target e) "ls-block"))]
                                (util/copy-to-clipboard! (.getValue cm))
-                               (notification/show! "Copied!" :success)))}
+                               (notification/show! (t :notification/copied) :success)))}
                 (ui/icon "copy")
-                "Copy")]
-              (lazy-editor/editor config (str (d/squuid)) attr code options)
+                (t :ui/copy))]
+              (lazy-editor/editor config editor-id attr code options)
               (let [options (:options options) block (:block config)]
                 (when (and (= language "clojure") (contains? (set options) ":results"))
                   (sci/eval-result code block)))]]))))))
@@ -3567,15 +4887,7 @@
   (try
     (match item
       ["Drawer" name lines]
-      (when (or (not= name "logbook")
-                (and
-                 (= name "logbook")
-                 (state/enable-timetracking?)
-                 (or (get-in (state/get-config) [:logbook/settings :enabled-in-all-blocks])
-                     (when (get-in (state/get-config)
-                                   [:logbook/settings :enabled-in-timestamped-blocks] true)
-                       (or (:block/scheduled (:block config))
-                           (:block/deadline (:block config)))))))
+      (when (not= name "logbook")
         [:div
          [:div.text-sm
           [:div.drawer {:data-drawer-name name}
@@ -3583,9 +4895,7 @@
             [:div.opacity-50.font-medium.logbook
              (util/format ":%s:" (string/upper-case name))]
             [:div.opacity-50.font-medium
-             (if (= name "logbook")
-               (logbook-cp lines)
-               (apply str lines))
+             (apply str lines)
              [:div ":END:"]]
             {:default-collapsed? true
              :title-trigger? true})]]])
@@ -3601,14 +4911,20 @@
 
       ["Paragraph" l]
            ;; TODO: speedup
-      (if (util/safe-re-find #"\"Export_Snippet\" \"embed\"" (str l))
-        (->elem :div (map-inline config l))
-        (->elem :div.is-paragraph (map-inline config l)))
+      (let [items (if (block-video/contains-video-macro? l)
+                    (video-inline-segments-cp config l)
+                    (map-inline config l))]
+        (if (util/safe-re-find #"\"Export_Snippet\" \"embed\"" (str l))
+          (->elem :div items)
+          (->elem :div.is-paragraph items)))
 
       ["Horizontal_Rule"]
       [:hr]
       ["Heading" h]
-      (block-container config h)
+      (let [{:keys [title]} h]
+        (->elem :div
+                (cons [:span "- "]
+                      (map-inline config title))))
       ["List" l]
       (let [lists (divide-lists l)]
         (if (= 1 (count lists))
@@ -3630,30 +4946,34 @@
       ["Example" l]
       [:pre.pre-wrap-white-space
        (join-lines l)]
-      ["Quote" _l]
-      [:div.warning "#+BEGIN_QUOTE is deprecated. Use '/Quote' command instead."]
+      ["Quote" l]
+      (if (:deprecated-org-quote? config)
+        [:div.warning (t :block/deprecated-quote)]
+        [:blockquote.ls-blockquote (markup-elements-cp config l)])
       ["Raw_Html" content]
       (when (not html-export?)
-        [:div.raw_html {:dangerouslySetInnerHTML
-                        {:__html (security/sanitize-html content)}}])
+        [:div.raw_html.inline-block
+         {:dangerouslySetInnerHTML
+          {:__html (security/sanitize-html content)}}])
       ["Export" "html" _options content]
       (when (not html-export?)
         [:div.export_html {:dangerouslySetInnerHTML
                            {:__html (security/sanitize-html content)}}])
       ["Hiccup" content]
       (ui/catch-error
-       [:div.warning {:title "Invalid hiccup"}
+      [:div.warning {:title (t :block/invalid-hiccup)}
         content]
-       [:div.hiccup_html {:dangerouslySetInnerHTML
-                          {:__html (hiccup->html content)}}])
+       [:div.hiccup_html.inline
+        {:dangerouslySetInnerHTML
+         {:__html (hiccup->html content)}}])
 
       ["Export" "latex" _options content]
       (if html-export?
         (latex/html-export content true false)
-        [:div.warning "'#+BEGIN_EXPORT latex' is deprecated. Use '/Math block' command instead."])
+        [:div.warning (t :block/deprecated-latex-export)])
 
       ["Custom" "query" _options _result _content]
-      [:div.warning "#+BEGIN_QUERY is deprecated. Use '/Advanced Query' command instead."]
+      [:div.warning (t :block/deprecated-query-syntax)]
 
       ["Custom" "note" _options result _content]
       (ui/admonition "note" (markup-elements-cp config result))
@@ -3731,256 +5051,267 @@
   [config col]
   (map #(markup-element-cp config %) col))
 
-(rum/defc block-item <
-  {:should-update config-block-should-update?}
-  [config item {:keys [top? bottom?]}]
-  (let [original-block item
-        linked-block (:block/link item)
-        loop-linked? (and linked-block (contains? (:links config) (:db/id linked-block)))
-        config (if linked-block
-                 (-> (assoc config :original-block original-block)
-                     (update :links (fn [ids] (conj (or ids #{}) (:db/id linked-block)))))
-                 config)
-        item (or (if loop-linked? item linked-block) item)
-        item (dissoc item :block/meta)
-        config' (assoc config
-                       :loop-linked? loop-linked?)]
-    (when-not (and loop-linked? (:block/name linked-block))
-      (rum/with-key (block-container config' item
-                                     (when (not (:block-children? config))
-                                       {:top? top?
-                                        :bottom? bottom?}))
-        (str
-         (:container-id config)
-         "-"
-         (:block/uuid item)
-         (when linked-block
-           (str "-" (:block/uuid original-block))))))))
+(def ^:private memoized-loaded-block-row
+  (react-core/memo
+   (fn [^js props]
+     (let [[config block child-uuids render-children opts] (.-args props)]
+       (loaded-block-container-inner
+        (assoc config :top? (:top? opts))
+        (dissoc block :block/meta)
+        (assoc opts
+               :child-uuids child-uuids
+               :render-children render-children))))
+   (fn [^js previous-props ^js next-props]
+     (let [[previous-config previous-block previous-child-uuids] (.-args previous-props)
+           [next-config next-block next-child-uuids] (.-args next-props)]
+       (and (same-block-revision? previous-block next-block)
+            (= (:current-page-title previous-config) (:current-page-title next-config))
+            (= previous-child-uuids next-child-uuids))))))
 
-(rum/defc block-list
-  [config blocks]
-  (let [[virtualized? _] (hooks/use-state (not (or (util/rtc-test?)
-                                                   (and (util/mobile?) (:journals? config))
-                                                   (if (:journals? config)
-                                                     (< (count blocks) 50)
-                                                     (< (count blocks) 10))
-                                                   (and (:block-children? config)
-                                                        ;; zoom-in block's children
-                                                        (not (and (:id config) (= (:id config) (str (:block/uuid (:block/parent (first blocks)))))))))))
-        render-item (fn [idx]
-                      (let [top? (zero? idx)
-                            bottom? (= (dec (count blocks)) idx)
-                            block (nth blocks idx)]
-                        (block-item (assoc config :top? top?)
-                                    block
-                                    {:top? top?
-                                     :bottom? bottom?})))
-        virtualized? (and virtualized? (seq blocks))
+(defn- render-loaded-block-row
+  [config block child-uuids render-children opts]
+  (react-core/createElement memoized-loaded-block-row
+                            #js {:args [config block child-uuids render-children opts]}))
+
+(defn- use-virtual-list-opts
+  "Shared virtualized-list wiring for flat block-uuid lists: scroll container,
+   item identity, overscan, and selection-range bookkeeping. Only the
+   standalone page outliner (config :virtualize?) window-renders; pages shown
+   inside other containers (views, journals, references, sidebar, previews)
+   always render their block lists in full."
+  [config block-uuids]
+  (let [disable-virtualized? (util/rtc-test-without-virtualization?)
+        block-uuids (vec block-uuids)
+        blocks-count (count block-uuids)
+        virtualized? (and (not disable-virtualized?)
+                          (or (util/force-virtualization?)
+                              (and (:virtualize? config)
+                                   (>= blocks-count 64))))
+        selection-block-ids (or (:selection/block-ids config) block-uuids)
+        scroll-container (or (:scroll-container config)
+                             (if-let [node (js/document.getElementById (:blocks-node-id config))]
+                               (util/app-scroll-container-node node)
+                               (util/app-scroll-container-node)))
+        scroll-container (if (fn? scroll-container)
+                           (scroll-container)
+                           scroll-container)
         *virtualized-ref (hooks/use-ref nil)
-        virtual-opts (when virtualized?
-                       {:ref *virtualized-ref
-                        :custom-scroll-parent (or (:scroll-container config)
-                                                  (if-let [node (js/document.getElementById (:blocks-node-id config))]
-                                                    (util/app-scroll-container-node node)
-                                                    (util/app-scroll-container-node)))
-                        :compute-item-key (fn [idx]
-                                            (let [block (nth blocks idx)]
-                                              (str (:container-id config) "-" (:db/id block))))
-                        ;; Leave some space for the new inserted block
-                        :increase-viewport-by 254
-                        :overscan 254
-                        :total-count (count blocks)
-                        :item-content (fn [idx]
-                                        (let [top? (zero? idx)
-                                              bottom? (= (dec (count blocks)) idx)
-                                              block (nth blocks idx)]
-                                          (block-item (assoc config :top? top?)
-                                                      block
-                                                      {:top? top?
-                                                       :bottom? bottom?})))})
-        *wrap-ref (hooks/use-ref nil)]
+        *block-uuids-ref (hooks/use-ref block-uuids)
+        *last-rendered-start (hooks/use-ref nil)
+        virtual-opts {:ref *virtualized-ref
+                      :custom-scroll-parent scroll-container
+                      :compute-item-key (fn [_idx block-uuid]
+                                          (str (:container-id config) "-" block-uuid))
+                      :increase-viewport-by 254
+                      :overscan 254
+                      :skipAnimationFrameInResizeObserver true
+                      :data (to-array block-uuids)
+                      :items-rendered
+                      (fn [^js rendered-items]
+                        (when (pos? (alength rendered-items))
+                          (let [previous-start (.-current *last-rendered-start)
+                                current-start (.-index (aget rendered-items 0))
+                                current-end (.-index (aget rendered-items
+                                                        (dec (alength rendered-items))))
+                                direction (cond
+                                            (or (nil? previous-start)
+                                                (= previous-start current-start)) nil
+                                            (< previous-start current-start) :down
+                                            :else :up)]
+                            (set! (.-current *last-rendered-start) current-start)
+                            (when (and direction
+                                       (block-selection/pointer-down?))
+                              (let [boundary-id
+                                    (block-selection/virtual-range-boundary-id
+                                     block-uuids direction current-start current-end)]
+                                (editor-handler/highlight-selection-area!
+                                 (str "ls-block-" boundary-id)
+                                 (str boundary-id)
+                                 {:append? true
+                                  :block-ids selection-block-ids}))))))
+                      :item-content (fn [idx block-uuid]
+                                      (subscribed-block-row
+                                       (assoc config
+                                              :selection/block-ids selection-block-ids)
+                                       block-uuid
+                                       {:top? (zero? idx)
+                                        :bottom? (= (dec blocks-count) idx)}))}]
+    (set! (.-current *block-uuids-ref) block-uuids)
+    {:virtualized? virtualized?
+     :virtual-opts virtual-opts
+     :*virtualized-ref *virtualized-ref
+     :*block-uuids-ref *block-uuids-ref}))
+
+(hsx/defc virtualizable-block-list
+  "Flat block list that switches to windowed rendering for large lists; used by
+   page roots and by nested children."
+  [config block-uuids]
+  (let [{:keys [virtualized? virtual-opts]} (use-virtual-list-opts config block-uuids)]
+    (when (seq block-uuids)
+      (if virtualized?
+        [:div.blocks-list-wrap
+         {:data-level (or (:level config) 0)
+          :data-virtuoso-scroller true}
+         (ui/virtualized-list virtual-opts)]
+        (plain-block-list config block-uuids)))))
+
+(hsx/defc linked-block-row
+  [config original-block original-child-uuids linked-uuid opts]
+  (let [linked-block (db-hooks/use-block linked-uuid)
+        linked-child-uuids (db-hooks/use-children
+                            (when-not (:collapsed? opts) linked-uuid))]
+    (if-not linked-block
+      (unloaded-block-placeholder)
+      (let [loop-linked? (or (contains? (:links config) (:db/id linked-block))
+                             (= (:reference-view-parent-uuid config)
+                                (:block/uuid linked-block)))
+            block (if loop-linked? original-block linked-block)
+            child-uuids (if loop-linked?
+                          original-child-uuids
+                          linked-child-uuids)
+            config' (-> config
+                        (assoc :loop-linked? loop-linked?
+                               :original-block original-block)
+                        (update :links (fnil conj #{}) (:db/id linked-block)))]
+        (with-library-child-uuids
+         config'
+         child-uuids
+         (fn [visible-uuids]
+           (render-loaded-block-row config'
+                                    block
+                                    visible-uuids
+                                    virtualizable-block-list
+                                    opts)))))))
+
+(hsx/defc subscribed-block-row
+  [config block-uuid & {:as opts}]
+  (let [block (db-hooks/use-block block-uuid)
+        temp-collapsed? (rfx/use-sub [:ui/collapsed-blocks
+                                      (state/get-current-repo)
+                                      (state/resolve-container-id (:container-id config))
+                                      block-uuid])
+        collapsed? (and block (block-collapsed? config block temp-collapsed?))
+        ;; Collapsed rows do not load children; expanding re-subscribes.
+        child-uuids (db-hooks/use-children (when-not collapsed? block-uuid))
+        linked-uuid (get-in block [:block/link :block/uuid])]
+    (cond
+      (nil? block)
+      (unloaded-block-placeholder)
+
+      (and (:library? config) (not (entity/page? block)))
+      nil
+
+      linked-uuid
+      (linked-block-row config block child-uuids linked-uuid
+                        (assoc opts :collapsed? collapsed?))
+
+      :else
+      (with-library-child-uuids
+       config
+       child-uuids
+       (fn [visible-uuids]
+         (render-loaded-block-row config block visible-uuids virtualizable-block-list opts))))))
+
+(hsx/defc plain-block-list
+  [config block-uuids]
+  (let [block-uuids (vec block-uuids)
+        blocks-count (count block-uuids)]
+    (when (seq block-uuids)
+      [:div.blocks-list-wrap
+       {:data-level (or (:level config) 0)}
+       (map-indexed
+        (fn [idx block-uuid]
+          ^{:key (str (:container-id config) "-" block-uuid)}
+          [subscribed-block-row
+           config
+           block-uuid
+           {:top? (zero? idx)
+            :bottom? (= (dec blocks-count) idx)}])
+        block-uuids)])))
+
+(hsx/defc page-root-virtual-list
+  [config block-uuids]
+  (let [{:keys [virtualized? virtual-opts *virtualized-ref *block-uuids-ref]}
+        (use-virtual-list-opts config block-uuids)]
     (hooks/use-effect!
      (fn []
-       (when virtualized?
-         (when (:current-page? config)
-           (let [ref (.-current *virtualized-ref)]
-             (ui-handler/scroll-to-anchor-block ref blocks false)
-             (state/set-state! :editor/virtualized-scroll-fn
-                               #(ui-handler/scroll-to-anchor-block ref blocks false))))
-         ;; Try to fix virtuoso scrollable container blink for the block insertion at bottom
-         (let [^js *ob (volatile! nil)]
-           (js/setTimeout
-            (fn []
-              (when-let [_inst (hooks/deref *virtualized-ref)]
-                (when-let [^js target (.-firstElementChild (hooks/deref *wrap-ref))]
-                  (let [set-wrap-h! #(when-let [ref (hooks/deref *wrap-ref)] (set! (.-height (.-style ref)) %))
-                        set-wrap-h! (debounce set-wrap-h! 16)
-                        ob (js/ResizeObserver.
-                            (fn []
-                              (when-let [h (and (hooks/deref *wrap-ref)
-                                                (.-height (.-style target)))]
-                                ;(prn "==>> debug: " h)
-                                (set-wrap-h! h))))]
-                    (.observe ob target)
-                    (vreset! *ob ob))))))
-           #(some-> @*ob (.disconnect)))))
-     [])
+       (when (and virtualized?
+                  (seq block-uuids)
+                  (:current-page? config))
+         (let [ref (.-current *virtualized-ref)]
+           (ui-handler/scroll-to-anchor-block ref block-uuids false)
+           (state/set-state! :editor/virtualized-scroll-fn
+                             #(ui-handler/scroll-to-anchor-block
+                               ref
+                               (.-current *block-uuids-ref)
+                               false))))
+       (fn []))
+     [virtualized?])
+    [:div.blocks-container.flex-1
+     {:containerid (:container-id config)}
+     (if virtualized?
+       [:div.blocks-list-wrap
+        {:data-level (or (:level config) 0)
+         :data-virtuoso-scroller true}
+        (ui/virtualized-list virtual-opts)]
+       (plain-block-list config block-uuids))]))
 
-    [:div.blocks-list-wrap
-     {:data-level (or (:level config) 0)
-      :ref *wrap-ref}
-     (cond
-       virtualized?
-       (ui/virtualized-list virtual-opts)
-       :else
-       (map-indexed (fn [idx block]
-                      (rum/with-key (render-item idx) (str (:container-id config) "-" (:db/id block))))
-                    blocks))]))
 
-(rum/defcs blocks-container < mixins/container-id rum/static
-  {:init (fn [state]
-           (assoc state ::id (str (random-uuid))))}
-  [state config blocks]
-  (let [doc-mode? (:document/mode? config)
-        id (::id state)]
-    (when (seq blocks)
+(defn- block-row-uuid
+  [block]
+  (let [block-uuid (if (uuid? block) block (:block/uuid block))]
+    (when-not (uuid? block-uuid)
+      (throw (ex-info "Invalid block row" {:block block})))
+    block-uuid))
+
+(hsx/defc blocks-container
+  [config blocks]
+  (let [block-uuids (mapv block-row-uuid blocks)
+        doc-mode? (:document/mode? config)
+        id (hooks/use-memo #(str (random-uuid)) [])
+        container-key (select-keys config [:id :sidebar? :embed? :custom-query? :query :current-block :table? :block? :db/id :page-name])
+        container-id (or (:container-id config) (state/get-container-id container-key))]
+    (when (seq block-uuids)
       [:div.blocks-container.flex-1
        {:id id
         :class (when doc-mode? "document-mode")
-        :containerid (:container-id state)}
-       (block-list (assoc config
-                          :blocks-node-id id
-                          :container-id (:container-id state))
-                   blocks)])))
+        :containerid container-id}
+       (plain-block-list (-> config
+                             (dissoc :virtualize?)
+                             (assoc :blocks-node-id id
+                                    :container-id container-id))
+                         block-uuids)])))
 
-(rum/defcs breadcrumb-with-container < rum/reactive db-mixins/query
-  {:init (fn [state]
-           (let [first-block (ffirst (:rum/args state))]
-             (assoc state
-                    ::initial-block first-block
-                    ::navigating-block (atom (:block/uuid first-block)))))}
-  [state blocks config]
-  (let [*navigating-block (::navigating-block state)
-        navigating-block (rum/react *navigating-block)
-        navigating-block-entity (db/entity [:block/uuid navigating-block])
-        navigated? (and
-                    navigating-block
-                    (not= (:db/id (:block/parent (::initial-block state)))
-                          (:db/id (:block/parent navigating-block-entity))))
-        blocks (if navigated?
-                 (let [block navigating-block-entity]
-                   [(model/sub-block (:db/id block))])
-                 blocks)]
-    [:div
-     (when (:breadcrumb-show? config)
-       (breadcrumb config (state/get-current-repo) (or navigating-block (:block/uuid (first blocks)))
-                   {:show-page? false
-                    :navigating-block *navigating-block
-                    :indent? true}))
-     (let [config' (assoc config
-                          :breadcrumb-show? false
-                          :navigating-block *navigating-block
-                          :navigated? navigated?)]
-       (blocks-container config' blocks))]))
+(defn- grouped-blocks-container
+  [config groups]
+  [:div.flex.flex-col.references-blocks-wrap
+   (for [[page page-blocks] groups
+         :let [page-blocks (vec (remove nil? page-blocks))]
+         :when (seq page-blocks)]
+     [:div.my-2.references-blocks-item
+      {:key (str "page-" (:db/id page))}
+      (ui/foldable
+       [:div.with-foldable-page
+        (page-cp config page)]
+       (fn []
+         (blocks-container config page-blocks))
+       {:debug-id page})])])
 
-(rum/defc ref-block-container
-  [config [page page-blocks]]
-  (let [alias? (:block/alias? page)
-        page (db/entity (:db/id page))
-        ;; FIXME: parents need to be sorted
-        parent-blocks (group-by :block/parent page-blocks)]
-    [:div.my-2.references-blocks-item {:key (str "page-" (:db/id page))}
-     (let [items (for [[parent blocks] parent-blocks]
-                   (let [blocks' (map (fn [b]
-                                        (if (e/entity? b)
-                                          b
-                                          (update b :block/children
-                                                  (fn [col]
-                                                    (tree/non-consecutive-blocks->vec-tree col))))) blocks)]
-                     (rum/with-key
-                       (breadcrumb-with-container blocks' config)
-                       (:db/id parent))))]
-       (if page
-         (ui/foldable
-          [:div.with-foldable-page
-           (page-cp config page)
-           (when alias? [:span.text-sm.font-medium.opacity-50 " Alias"])]
-          items
-          {:debug-id page})
-         [:div.only-page-blocks items]))]))
+(defn- grouped-block-rows?
+  [blocks]
+  (or (map? blocks)
+      (let [row (first blocks)]
+        (and (sequential? row)
+             (= 2 (count row))
+             (map? (first row))
+             (sequential? (second row))))))
 
-;; headers to hiccup
 (defn ->hiccup
   [blocks config option]
   [:div.content
    (cond-> option
      (:document/mode? config) (assoc :class "doc-mode"))
-   (cond
-     (and (:custom-query? config) (:group-by-page? config))
-     [:div.flex.flex-col
-      (let [blocks (sort-by (comp :block/journal-day first) > blocks)]
-        (for [[page blocks] blocks]
-          (let [alias? (:block/alias? page)
-                page (db/entity (:db/id page))
-                blocks (tree/non-consecutive-blocks->vec-tree blocks)
-                parent-blocks (group-by :block/parent blocks)]
-            [:div.custom-query-page-result {:key (str "page-" (:db/id page))}
-             (ui/foldable
-              [:div
-               (page-cp config page)
-               (when alias? [:span.text-sm.font-medium.opacity-50 " Alias"])]
-              (fn []
-                (let [{top-level-blocks true others false} (group-by
-                                                            (fn [b] (= (:db/id page) (:db/id (first b))))
-                                                            parent-blocks)
-                      sorted-parent-blocks (concat top-level-blocks others)]
-                  (for [[parent blocks] sorted-parent-blocks]
-                    (let [top-level? (= (:db/id parent) (:db/id page))]
-                      (rum/with-key
-                        (breadcrumb-with-container blocks (assoc config :top-level? top-level?))
-                        (:db/id parent))))))
-              {:debug-id page})])))]
-
-     (and (:ref? config) (:group-by-page? config) (vector? (first blocks)))
-     [:div.flex.flex-col.references-blocks-wrap
-      (let [blocks (sort-by (comp :block/journal-day first) > blocks)
-            scroll-container (or (:scroll-container config)
-                                 (util/app-scroll-container-node))
-            scroll-container (if (fn? scroll-container)
-                               (scroll-container) scroll-container)]
-        (when (seq blocks)
-          (if (:sidebar? config)
-            (for [block blocks]
-              (rum/with-key
-                (ref-block-container config block)
-                (str "ref-" (:container-id config) "-" (:db/id (first block)))))
-            (ui/virtualized-list
-             {:custom-scroll-parent scroll-container
-              :compute-item-key (fn [idx]
-                                  (let [block (nth blocks idx)]
-                                    (str "ref-" (:container-id config) "-" (:db/id (first block)))))
-              :total-count (count blocks)
-              :item-content (fn [idx]
-                              (let [block (nth blocks idx)]
-                                (ref-block-container config block)))}))))]
-
-     (and (:group-by-page? config)
-          (vector? (first blocks)))
-     [:div.flex.flex-col
-      (let [blocks (sort-by (comp :block/journal-day first) > blocks)]
-        (for [[page blocks] blocks]
-          (let [blocks (remove nil? blocks)]
-            (when (seq blocks)
-              (let [alias? (:block/alias? page)
-                    page (db/entity (:db/id page))]
-                [:div.my-2 {:key (str "page-" (:db/id page))}
-                 (ui/foldable
-                  [:div
-                   (page-cp config page)
-                   (when alias? [:span.text-sm.font-medium.opacity-50 " Alias"])]
-                  (fn []
-                    (blocks-container config blocks))
-                  {})])))))]
-
-     :else
+   (if (and (:group-by-page? config)
+            (grouped-block-rows? blocks))
+     (grouped-blocks-container config blocks)
      (blocks-container config blocks))])

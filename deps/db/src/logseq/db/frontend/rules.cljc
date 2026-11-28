@@ -1,10 +1,8 @@
 (ns ^:bb-compatible logseq.db.frontend.rules
-  "Datalog rules mostly for DB graphs. `rules`
-   is the only var also used by file graphs"
-  (:require [logseq.db.file-based.rules :as file-rules]))
+  "Datalog rules for DB graphs")
 
 (def ^:large-vars/data-var rules
-  "Rules used mainly in frontend.db.model for both DB and file graphs"
+  "Rules used mainly in frontend.db.model"
   ;; rule "parent" is optimized for parent node -> child node nesting queries
   {:parent
    '[[(parent ?p ?c)
@@ -24,13 +22,7 @@
    '[[(alias ?e2 ?e1)
       [?e2 :block/alias ?e1]]
      [(alias ?e2 ?e1)
-      [?e1 :block/alias ?e2]]
-     [(alias ?e1 ?e3)
-      [?e1 :block/alias ?e2]
-      [?e2 :block/alias ?e3]]
-     [(alias ?e3 ?e1)
-      [?e1 :block/alias ?e2]
-      [?e2 :block/alias ?e3]]]
+      [?e1 :block/alias ?e2]]]
 
    :self-ref
    '[(self-ref ?b ?ref)
@@ -83,12 +75,23 @@
 (def ^:large-vars/data-var db-query-dsl-rules
   "Rules used by frontend.query.dsl for DB graphs"
   (merge
-   (dissoc file-rules/query-dsl-rules :namespace
-           :page-property :has-page-property
-           :page-tags :all-page-tags)
    rules
 
-   {:between
+   {:page-ref
+    '[(page-ref ?b ?ref)
+      (has-ref ?b ?ref)]
+
+    :block-content
+    '[(block-content ?b ?query)
+      [?b :block/title ?content]
+      [(clojure.string/includes? ?content ?query)]]
+
+    :page
+    '[(page ?b ?page-name)
+      [?b :block/page ?bp]
+      [?bp :block/name ?page-name]]
+
+    :between
     '[(between ?b ?start ?end)
       [?b :block/page ?p]
       [?p :block/tags :logseq.class/Journal]
@@ -142,10 +145,7 @@
     '[(object-has-class-property? ?b ?prop)
       [?prop-e :db/ident ?prop]
       [?t :logseq.property.class/properties ?prop-e]
-      [?b :block/tags ?tc]
-      (or
-       [(= ?t ?tc)]
-       (class-extends ?t ?tc))]
+      (class-instance ?t ?b)]
 
     :has-property-or-object-property
     '[(has-property-or-object-property? ?b ?prop)
@@ -239,7 +239,8 @@
       [?prop-e :block/tags :logseq.class/Property]
       (ref-property-value-with-default ?b ?prop-e ?val)]
 
-    ;; `property` is slow, don't use it for user-facing queries
+    ;; `property` is slow so don't use it for user-facing queries.
+    ;; However this is still useful as it is the only self-contained way to query properties
     :property
     '[(property ?b ?prop ?val)
       [?prop-e :db/ident ?prop]
@@ -280,25 +281,43 @@
        [(identity ?tags) [?spec ...]]
        (tag-spec->tag ?tag ?spec)
 
-       ;; tag/class attached to block
-       [?b :block/tags ?tc]
-
-       ;; direct or descendant
-       (or
-        [(= ?tag ?tc)]
-        (class-extends ?tag ?tc))
+       ;; tag/class attached to block, directly or through a descendant class
+       (class-instance ?tag ?b)
 
        [(missing? $ ?b :block/link)]]]
 
+    :class-instance
+    '[(class-instance ?class ?b)
+      [?b :block/tags ?tc]
+      (or
+       [(= ?class ?tc)]
+       (class-extends ?class ?tc))]
+
+    ;; Matches a stored title exactly (direct callers pass capitalized values)
+    ;; or by its lowercase form (the DSL lowercases filter args).
+    ;; Only Task and Task subclasses match; a non-Task class that reuses
+    ;; Status (including its default Todo) must not.
     :task
     '[(task ?b ?statuses)
+      [?task-class :db/ident :logseq.class/Task]
+      (class-instance ?task-class ?b)
       (ref-property-with-default ?b :logseq.property/status ?val)
-      [(contains? ?statuses ?val)]]
+      [(str ?val) ?val-str]
+      [(clojure.string/lower-case ?val-str) ?val-lower]
+      (or
+       [(contains? ?statuses ?val)]
+       [(contains? ?statuses ?val-lower)])]
 
+    ;; Priority is not Task-gated: file import and property-set leave
+    ;; Priority-only blocks without #Task, unlike Status.
     :priority
     '[(priority ?b ?priorities)
       (ref-property-with-default ?b :logseq.property/priority ?priority)
-      [(contains? ?priorities ?priority)]]}))
+      [(str ?priority) ?priority-str]
+      [(clojure.string/lower-case ?priority-str) ?priority-lower]
+      (or
+       [(contains? ?priorities ?priority)]
+       [(contains? ?priorities ?priority-lower)])]}))
 
 (def rules-dependencies
   "For db graphs, a map of rule names and the rules they depend on. If this map
@@ -308,12 +327,13 @@
    :page-ref #{:has-ref}
 
    ;; simple query helpers
-   :task #{:ref-property-with-default}
+   :class-instance #{:class-extends}
+   :task #{:ref-property-with-default :class-instance}
    :priority #{:ref-property-with-default}
-   :tags #{:class-extends}
+   :tags #{:class-instance}
 
    :has-property-or-object-property #{:object-has-class-property}
-   :object-has-class-property #{:class-extends}
+   :object-has-class-property #{:class-instance}
    :has-simple-query-property #{:has-property-or-object-property}
    :has-private-simple-query-property #{:has-property-or-object-property}
    :property-missing-value #{:object-has-class-property}

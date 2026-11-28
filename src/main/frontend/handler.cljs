@@ -5,6 +5,7 @@
             [electron.ipc :as ipc]
             [electron.listener :as el]
             [frontend.components.block :as block]
+            [frontend.components.block.breadcrumb :as block-breadcrumb]
             [frontend.components.content :as cp-content]
             [frontend.components.editor :as editor]
             [frontend.components.page :as page]
@@ -12,31 +13,33 @@
             [frontend.components.user.login :as user.login]
             [frontend.config :as config]
             [frontend.context.i18n :as i18n]
-            [frontend.db.react :as react]
             [frontend.db.restore :as db-restore]
+            [frontend.db.subs :as db-subs]
             [frontend.error :as error]
             [frontend.handler.command-palette :as command-palette]
-            [frontend.handler.db-based.vector-search-flows :as vector-search-flows]
             [frontend.handler.e2ee]
             [frontend.handler.events :as events]
+            [frontend.handler.events.export]
             [frontend.handler.events.rtc]
             [frontend.handler.events.ui]
+            [frontend.handler.graph :as graph-handler]
             [frontend.handler.global-config :as global-config-handler]
             [frontend.handler.page :as page-handler]
             [frontend.handler.plugin :as plugin-handler]
             [frontend.handler.plugin-config :as plugin-config-handler]
             [frontend.handler.repo :as repo-handler]
             [frontend.handler.repo-config :as repo-config-handler]
+            [frontend.handler.route :as route-handler]
             [frontend.handler.ui :as ui-handler]
             [frontend.handler.user :as user-handler]
-            [frontend.idb :as idb]
+            [frontend.common.idb :as idb]
             [frontend.mobile.util :as mobile-util]
             [frontend.modules.instrumentation.core :as instrument]
             [frontend.modules.shortcut.core :as shortcut]
             [frontend.persist-db :as persist-db]
-            [frontend.persist-db.browser :as db-browser]
             [frontend.state :as state]
             [frontend.util :as util]
+            [frontend.util.url :as url-util]
             [goog.object :as gobj]
             [lambdaisland.glogi :as log]
             [promesa.core :as p]))
@@ -48,17 +51,42 @@
           (when-not (error/ignored? message)
             (log/error :exception error)))))
 
-(defn- watch-for-date!
+(defn- clear-stale-current-repo!
   []
-  (let [f (fn []
-            (page-handler/create-today-journal!))]
-    (f)
-    (js/setInterval f 3000)))
+  (when (state/get-current-repo)
+    (state/set-current-repo! nil)
+    (db-subs/reset-graph! nil)))
+
+(defn- discard-unregistered-current-repo!
+  [registered-repos]
+  (let [current (state/get-current-repo)
+        registered (set registered-repos)]
+    (when (and current (not (contains? registered current)))
+      (log/warn :event :startup/stale-current-repo :repo current)
+      (clear-stale-current-repo!))))
+
+(defn- <discard-missing-electron-current-repo!
+  "Drop a last-opened graph that is no longer on disk before starting its worker.
+
+  Desktop `getGraphs` lists directories without starting a runtime, so this does
+  not depend on Electron preserving IPC error codes."
+  []
+  (if-not (util/electron?)
+    (p/resolved nil)
+    (-> (p/let [names (ipc/ipc "getGraphs")]
+          (discard-unregistered-current-repo!
+           (map str (bean/->clj names))))
+        (p/catch (fn [error]
+                   (log/warn :event :startup/list-graphs-failed :error error)
+                   nil)))))
 
 (defn restore-and-setup!
   [repo]
   (when repo
-    (-> (p/let [_ (db-restore/restore-graph! repo)]
+    (-> (p/let [_ (db-restore/restore-graph! repo)
+                _ (repo-handler/<restore-date-formatter! repo)
+                _ (graph-handler/<upsert-current-graph-registry!)]
+          (graph-handler/remember-current-graph-id-in-tab!)
           (repo-config-handler/start {:repo repo}))
         (p/then
          (fn []
@@ -79,13 +107,40 @@
                 (state/set-db-restoring! false))))))
         (p/then
          (fn []
-           (js/console.log "db restored, setting up repo hooks")
+           (log/info :event :db-restored)
 
            (page-handler/init-commands!)
 
-           (watch-for-date!)))
+           (page-handler/watch-for-date!)))
         (p/catch (fn [error]
-                   (log/error :exception error))))))
+                   (log/error :exception error)
+                   (when (error/graph-absent-error? error)
+                     (clear-stale-current-repo!)
+                     (state/set-db-restoring! false)
+                     (throw error)))))))
+
+(defn- <restore-or-demo!
+  [repo]
+  (if (nil? repo)
+    (repo-handler/new-db! config/demo-repo)
+    (-> (restore-and-setup! repo)
+        (p/catch (fn [error]
+                   (if (error/graph-absent-error? error)
+                     (repo-handler/new-db! config/demo-repo)
+                     (throw error)))))))
+
+(defn <open-startup-repo!
+  "Opens the resolved startup graph. A missing graph falls back to the next
+  registered repo, then to the demo graph."
+  [repo repos]
+  (if (nil? repo)
+    (repo-handler/new-db! config/demo-repo)
+    (-> (restore-and-setup! repo)
+        (p/catch (fn [error]
+                   (if (error/graph-absent-error? error)
+                     (<restore-or-demo!
+                      (:url (first (remove #(= repo (:url %)) repos))))
+                     (throw error)))))))
 
 (defn- handle-connection-change
   [e]
@@ -104,7 +159,7 @@
   (state/set-component! :block/linked-references reference/references)
   (state/set-component! :block/container block/block-container)
   (state/set-component! :block/inline-title block/inline-title)
-  (state/set-component! :block/breadcrumb block/breadcrumb)
+  (state/set-component! :block/breadcrumb block-breadcrumb/breadcrumb)
   (state/set-component! :block/reference block/block-reference)
   (state/set-component! :block/blocks-container block/blocks-container)
   (state/set-component! :block/properties-cp block/db-properties-cp)
@@ -121,67 +176,88 @@
     (p/let [info (ipc/ipc :system/info)]
       (state/set-state! :system/info (bean/->clj info)))))
 
+(defn- current-url-target
+  []
+  (try
+    (url-util/parse-web-url-target (.-href js/window.location))
+    (catch js/Error e
+      (log/warn :url-target/parse-failed e)
+      nil)))
+
+(defn- apply-url-target-route!
+  [url-target]
+  (let [{:keys [to page-id block-id]} (:route url-target)]
+    (case to
+      :page
+      (route-handler/redirect-to-page! page-id)
+
+      :block
+      (route-handler/redirect-to-page! block-id)
+
+      nil)))
+
 (defn start!
   [render]
-  (let [t1 (util/time-ms)]
-    (p/do!
-     (idb/start)
-     (plugin-handler/setup!)
-     (render))
+  (state/set-db-restoring! true)
+  (let [t1 (util/time-ms)
+        ui-ready (p/do!
+                  (idb/start)
+                  (get-system-info)
+                  (plugin-handler/setup!)
+                  (render))]
 
-    (get-system-info)
-    (set-global-error-notification!)
+      (set-global-error-notification!)
 
-    (register-components-fns!)
-    (user-handler/restore-tokens-from-localstorage)
-    (user.login/setup-configure!)
-    (state/set-db-restoring! true)
-    (when (util/electron?)
-      (el/listen!))
+      (register-components-fns!)
+      (user-handler/restore-tokens-from-localstorage)
+      (user.login/setup-configure!)
+      (when (util/electron?)
+        (el/listen!))
 
-    (i18n/start)
-    (instrument/init)
+      (i18n/start)
+      (instrument/init)
 
-    (react/run-custom-queries-when-idle!)
+      (events/run!)
 
-    (events/run!)
+      (log/info ::start-web-worker {})
 
-    (log/info ::start-web-worker {})
-
-    (p/do!
-     (-> (p/let [t2 (util/time-ms)
-                 _ (db-browser/start-db-worker!)
-                 _ (log/info ::db-worker-spent-time (- (util/time-ms) t2))
-                 repos (repo-handler/get-repos)
-                 _ (state/set-repos! repos)
-                 _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
-                 repo (or (state/get-current-repo) (:url (first repos)))
-                 _ (if (empty? repos)
-                     (repo-handler/new-db! config/demo-repo)
-                     (restore-and-setup! repo))]
-           (set-network-watcher!)
-
-           (when (util/electron?)
-             (persist-db/run-export-periodically!))
-           (when (mobile-util/native-platform?)
-             (state/restore-mobile-theme!)))
-         (p/catch (fn [e]
-                    (js/console.error "Error while restoring repos: " e)))
-         (p/finally (fn []
-                      (state/set-db-restoring! false)
-                      (p/resolve! state/app-ready-promise true)
-                      (log/info ::app-init-spent-time (- (util/time-ms) t1))
-                      (when-not (util/mobile?)
-                        (p/let [webgpu-available? (db-browser/<check-webgpu-available?)]
-                          (log/info :webgpu-available? webgpu-available?)
-                          (when webgpu-available?
-                            (p/do! (db-browser/start-inference-worker!)
-                                   (db-browser/<connect-db-worker-and-infer-worker!)
-                                   (reset! vector-search-flows/*infer-worker-ready true))))
-                        nil)))))))
-
-(defn stop! []
-  (prn "stop!"))
+      (-> ui-ready
+          (p/then
+           (fn []
+             (p/let [t2 (util/time-ms)
+                     _ (<discard-missing-electron-current-repo!)
+                     _ (persist-db/<start-runtime!)
+                     _ (log/info ::db-worker-spent-time (- (util/time-ms) t2))
+                     repos (repo-handler/get-repos)
+                     _ (state/set-repos! repos)
+                     _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
+                     url-target (current-url-target)
+                     registry (graph-handler/<get-graph-registry)
+                     target-repo (when (seq url-target)
+                                   (:repo (graph-handler/resolve-registry-target
+                                           (concat registry
+                                                   (graph-handler/registry-from-repo-summaries repos))
+                                           url-target)))
+                     _ (when (and (seq (:graph-id url-target)) (nil? target-repo))
+                         (log/warn :url-target/unresolved-graph-id url-target))
+                     repo (graph-handler/resolve-startup-repo
+                           registry
+                           repos
+                           url-target
+                           (graph-handler/get-tab-graph)
+                           (state/get-current-repo))
+                     _ (<open-startup-repo! repo repos)
+                     _ (when target-repo
+                         (apply-url-target-route! url-target))]
+               (set-network-watcher!)
+               (when (mobile-util/native-platform?)
+                 (state/restore-mobile-theme!)))))
+          (p/catch (fn [e]
+                     (js/console.error "Error while restoring repos: " e)))
+          (p/finally (fn []
+                       (state/set-db-restoring! false)
+                       (p/resolve! state/app-ready-promise true)
+                       (log/info ::app-init-spent-time (- (util/time-ms) t1)))))))
 
 (defn quit-and-install-new-version!
   []

@@ -33,11 +33,6 @@
   [entity]
   (has-tag? entity :logseq.class/Property))
 
-(defn whiteboard?
-  "Given a page entity or map, check if it is a whiteboard page"
-  [entity]
-  (has-tag? entity :logseq.class/Whiteboard))
-
 (defn closed-value?
   [entity]
   (some? (:block/closed-value-property entity)))
@@ -52,14 +47,24 @@
   (or (internal-page? entity)
       (journal? entity)
       (class? entity)
-      (property? entity)
-      (whiteboard? entity)))
+      (property? entity)))
 
 (defn asset?
   "Given an entity or map, check if it is an asset block"
   [entity]
   ;; Can't use :block/tags because this is used in some perf sensitive fns like ldb/transact!
   (some? (:logseq.property.asset/type entity)))
+
+(defn some-parent
+  "First truthy result of `(f parent)` while walking `entity`'s :block/parent
+  chain, closest parent first. Stops on a parent without :db/id or a cycle."
+  [entity f]
+  (loop [parent (:block/parent entity)
+         seen #{}]
+    (when-let [parent-id (:db/id parent)]
+      (when-not (contains? seen parent-id)
+        (or (f parent)
+            (recur (:block/parent parent) (conj seen parent-id)))))))
 
 (defn hidden?
   [page]
@@ -68,7 +73,19 @@
      (if (string? page)
        (string/starts-with? page "$$$")
        (when (or (map? page) (de/entity? page))
-         (:logseq.property/hide? page))))))
+         (or (:logseq.property/hide? page)
+             (:logseq.property/deleted-at page)
+             (some-parent page
+                          (fn [parent]
+                            (or (:logseq.property/hide? parent)
+                                (:logseq.property/deleted-at parent))))))))))
+
+(defn recycled?
+  [entity]
+  (boolean
+   (when (or (map? entity) (de/entity? entity))
+     (or (:logseq.property/deleted-at entity)
+         (some-parent entity :logseq.property/deleted-at)))))
 
 (defn object?
   [node]
@@ -80,7 +97,6 @@
   (let [ident->type {:logseq.class/Tag :class
                      :logseq.class/Property :property
                      :logseq.class/Journal :journal
-                     :logseq.class/Whiteboard :whiteboard
                      :logseq.class/Page :page}]
     (set (map #(ident->type (:db/ident %)) (:block/tags entity)))))
 
@@ -92,3 +108,9 @@
 (defn get-pages-by-name
   [db page-name]
   (d/datoms db :avet :block/name (common-util/page-name-sanity-lc page-name)))
+
+(defn entity->map
+  "Convert a db Entity to a map"
+  [e]
+  (assert (de/entity? e))
+  (assoc (into {} e) :db/id (:db/id e)))

@@ -1,9 +1,5 @@
 (ns ^:no-doc frontend.handler.assets
-  (:require [cljs-http-missionary.client :as http]
-            [clojure.string :as string]
-            [frontend.common.crypt :as crypt]
-            [frontend.common.missionary :as c.m]
-            [frontend.common.thread-api :as thread-api :refer [def-thread-api]]
+  (:require [clojure.string :as string]
             [frontend.config :as config]
             [frontend.fs :as fs]
             [frontend.state :as state]
@@ -12,22 +8,18 @@
             [logseq.common.config :as common-config]
             [logseq.common.path :as path]
             [logseq.common.util :as common-util]
-            [logseq.db :as ldb]
             [logseq.db.frontend.asset :as db-asset]
             [medley.core :as medley]
-            [missionary.core :as m]
-            [promesa.core :as p])
-  (:import [missionary Cancelled]))
+            [promesa.core :as p]))
 
 (defn exceed-limit-size?
-  "Asset size no more than 100M"
   [^js file]
-  (> (.-size file) (* 100 1024 1024)))
+  (> (.-size file) common-config/max-asset-size))
 
 (defn alias-enabled?
   []
   (and (util/electron?)
-       (:assets/alias-enabled? @state/state)))
+       (:assets/alias-enabled? (state/get-state))))
 
 (defn clean-path-prefix
   [path]
@@ -43,7 +35,7 @@
 
 (defn get-alias-dirs
   []
-  (:assets/alias-dirs @state/state))
+  (:assets/alias-dirs (state/get-state)))
 
 (defn get-alias-by-dir
   [dir]
@@ -57,6 +49,33 @@
     (medley/find-first #(= name (:name (second %1)))
                        (medley/indexed alias-dirs))))
 
+(defn get-area-block-asset-url
+  "Returns asset url for an area block used by pdf assets. This lives in this ns
+  because it is used by this dep and needs to be independent from the frontend app"
+  [block]
+  (when-let [image (:logseq.property.pdf/hl-image block)]
+    (str "./assets/" (:block/uuid image) ".png")))
+
+(defn- windows-drive-absolute-path?
+  [path]
+  (and (string? path)
+       (boolean (re-find #"^[A-Za-z]:[\/\\]" path))))
+
+(defn- protect-windows-drive-in-assets-path
+  [path]
+  (cond-> path
+    (windows-drive-absolute-path? path)
+    (string/replace-first #":" "/logseq__colon/")))
+
+(defn asset-protocol-url->media-url
+  [url]
+  (if (and (common-config/local-protocol-asset? url)
+           (not (util/electron?)))
+    (-> url
+        (common-config/remove-asset-protocol)
+        (string/replace-first "/logseq__colon/" ":/"))
+    url))
+
 (defn resolve-asset-real-path-url
   [repo rpath]
   (when-let [rpath (and (string? rpath)
@@ -69,30 +88,81 @@
                       encoded-chars? (boolean (re-find #"(?i)%[0-9a-f]{2}" rpath))
                       rpath (if encoded-chars? (js/decodeURI rpath) rpath)
                       graph-root (config/get-repo-dir repo)
-                      has-schema? (string/starts-with? graph-root "file:")]
+                      graph-root (if (util/electron?)
+                                   (protect-windows-drive-in-assets-path graph-root)
+                                   graph-root)
+                      has-schema? (string/starts-with? graph-root "file:")
+                      protocol (if (util/electron?) "assets:" "file:")]
                   (if has-schema?
                     (path/path-join graph-root rpath)
-                    (path/prepend-protocol "file:" (path/path-join graph-root rpath))))]
+                    (path/prepend-protocol protocol (path/path-join graph-root rpath))))]
         ret))))
 
 (defn normalize-asset-resource-url
   "try to convert resource file to url asset link"
   [path]
-  (let [protocol-link? (common-config/protocol-path? path)]
+  (let [windows-drive-path? (windows-drive-absolute-path? path)
+        protocol-link? (and (not windows-drive-path?)
+                            (common-config/protocol-path? path))]
     (cond
       protocol-link?
       path
 
       ;; BUG: avoid double encoding from PDF assets
-      (path/absolute? path)
-      (if (boolean (re-find #"(?i)%[0-9a-f]{2}" path)) ;; has encoded chars?
-        ;; Incoming path might be already URL encoded. from PDF assets
-        (path/path-join "file://" (common-util/safe-decode-uri-component path))
-        (path/path-join "file://" path))
+      (or (path/absolute? path)
+          windows-drive-path?)
+      (let [protocol (if (util/electron?) "assets://" "file://")
+            path (if (util/electron?)
+                   (protect-windows-drive-in-assets-path path)
+                   path)]
+        (if (boolean (re-find #"(?i)%[0-9a-f]{2}" path)) ;; has encoded chars?
+          ;; Incoming path might be already URL encoded. from PDF assets
+          (path/path-join protocol (common-util/safe-decode-uri-component path))
+          (path/path-join protocol path)))
 
       :else ;; relative path or alias path
       (some-> (resolve-asset-real-path-url (state/get-current-repo) path)
               (common-util/safe-decode-uri-component)))))
+
+(defn- encode-iframe-path-segment
+  [segment]
+  (let [escaped (string/replace segment #"%(?![0-9a-fA-F]{2})" "%25")
+        decoded (try
+                  (js/decodeURIComponent escaped)
+                  ;; Invalid escapes represent literal filename characters.
+                  (catch :default _ segment))]
+    (js/encodeURIComponent decoded)))
+
+(defn local-file-iframe-src->assets-url
+  "Return an assets URL for a file or graph-relative asset `src`, or nil.
+
+  Preserve URL parameters and fragments, and encode filesystem path segments
+  once for the Electron assets protocol."
+  [src]
+  (when (string? src)
+    (when-let [url (try
+                     (cond
+                       (re-find #"(?i)^file:" src)
+                       (js/URL. src)
+
+                       (re-find #"^(?:\./|\.\./)*assets/" src)
+                       (when-let [repo-dir (some-> (state/get-current-repo) config/get-repo-dir)]
+                         (js/URL. (string/replace-first src #"^[./]+" "")
+                                  (str (path/prepend-protocol "file:" repo-dir) "/"))))
+                     (catch :default _ nil))]
+      (let [pathname (string/replace-first (.-pathname url)
+                                           #"^/([A-Za-z]):/" "/$1/logseq__colon/")
+            encoded-path (string/replace pathname #"[^/]+" encode-iframe-path-segment)]
+        (str "assets://" (.-host url) encoded-path (.-search url) (.-hash url))))))
+
+(defn file-url->assets-url
+  "Wraps a `file:` URL for native resolution by the Electron assets protocol."
+  [src]
+  (when (and (string? src) (re-find #"(?i)^file:" src))
+    (when-let [^js url (try (js/URL. src) (catch :default _ nil))]
+      (let [file-url (str "file://" (.-host url) (.-pathname url))]
+        (str common-config/local-file-asset-prefix "/" (js/encodeURIComponent file-url)
+             (.-search url) (.-hash url))))))
 
 (defn <make-data-url
   [path]
@@ -115,39 +185,145 @@
               css
               (map vector rel-paths blob-urls)))))
 
+(defn- decode-percent-encoded-file-path
+  "Decode one level of %XX escapes in each segment of a path string.
+
+  Markdown file links can keep %20 after the file:// scheme is stripped,
+  and a raw URL pathname keeps %20 after unwrap.  Those must become real
+  spaces before assets:// encoding, otherwise % is encoded again and the
+  URL contains %2520.
+
+  Decoding is per segment so an undecodable filename (e.g. `50%ba.png`,
+  where %ba is not valid UTF-8) is kept as literal characters without
+  blocking escapes elsewhere in the path."
+  [file-path]
+  (if (and (string? file-path)
+           (re-find #"(?i)%[0-9a-f]{2}" file-path))
+    (->> (string/split file-path #"/")
+         (map (fn [segment]
+                (let [escaped (string/replace segment #"%(?![0-9a-fA-F]{2})" "%25")]
+                  (try
+                    (.normalize (js/decodeURIComponent escaped) "NFC")
+                    ;; Invalid escapes are literal filename characters.
+                    (catch :default _ segment)))))
+         ;; string/join is deliberate: decoded segments are literal, so
+         ;; path-join's '..' / '.' resolution must not run on them.
+         #_{:clj-kondo/ignore [:path-invalid-construct/string-join]}
+         (string/join "/"))
+    file-path))
+
+(defn- file-url->encoded-path
+  "Extract the still percent-encoded pathname of a file:// or assets:// URL.
+
+  path/url-to-path is not used here because it decodes the URL before
+  reading the pathname: that collapses `%2520` (a literal `%20` in the
+  filename) into `%20` (a space).  Decoding the raw pathname once keeps
+  the two apart."
+  [file-url]
+  (if-let [^js url (try
+                     (js/URL. (string/replace file-url "assets://" "file://"))
+                     (catch :default e
+                       (log/error :assets/file-url-parse-failed {:file-url file-url :error e})
+                       nil))]
+    (let [path (.-pathname url)
+          host (.-host url)
+          path (if (string/starts-with? path "///")
+                 (subs path 2)
+                 path)
+          ;; assets:// URLs protect a Windows drive colon as
+          ;; /logseq__colon/ (see electron.utils/
+          ;; decode-protected-assets-schema-path); restore it before the
+          ;; drive-letter rule below so it resolves to a native C:/ path
+          path (string/replace path "/logseq__colon/" ":/")
+          ;; Win path fix: /C: or /C%3A (encoded drive colon) -> C:
+          path (if (re-find #"(?i)^/[a-zA-Z](?::|%3A)" path)
+                 (subs path 1)
+                 path)]
+      (if (string/blank? host)
+        path
+        (str "//" host path)))
+    file-url))
+
+(defn- local-file-path->absolute-path
+  "Resolve a filesystem path to an absolute native path.
+
+  `~` expands to the user home, `file://`/`assets://` URLs unwrap to their
+  raw URL pathname, absolute paths pass through, and `./`/`../`/bare
+  relative paths resolve against the graph dir.
+
+  Decoding applies only to the supplied path/URL portion: `%20` (or other
+  %XX) left by a stripped file:// link or carried in a URL pathname
+  becomes the real character, so later assets:// encoding produces %20
+  rather than %2520.  The repo/home prefixes are native paths and are not
+  decoded — a literal % in them must stay literal.  See
+  decode-percent-encoded-file-path for how literal % is preserved."
+  [file-path repo-dir]
+  (cond
+    (string/starts-with? file-path "~")
+    (path/path-join (get-in (state/get-state) [:system/info :home-dir])
+                    (decode-percent-encoded-file-path
+                     (string/replace-first file-path #"^~[/\\]*" "")))
+
+    (path/is-file-url? file-path)
+    (decode-percent-encoded-file-path (file-url->encoded-path file-path))
+
+    (path/absolute? file-path)
+    (decode-percent-encoded-file-path (path/file-url-or-path->path file-path))
+
+    :else
+    (path/path-join repo-dir (decode-percent-encoded-file-path file-path))))
+
+(defn file-path->assets-url
+  "Resolve a local filesystem path to an Electron assets:// URL.
+
+  `~/`, `file://`, absolute paths are used as-is; `./`/`../`/bare relative
+  paths resolve against the current graph dir.
+
+  Incoming %20 (or other %XX) in a native path is decoded before the URL is
+  encoded, so assets:// contains a single %20 rather than %2520."
+  [file-path]
+  (path/prepend-protocol "assets:"
+                         (protect-windows-drive-in-assets-path
+                          (local-file-path->absolute-path file-path
+                                                          (config/get-repo-dir (state/get-current-repo))))))
+
 (defn <make-asset-url
   "Make accessible asset url from path.
    If path is absolute url, return it directly.
    If path is relative path, return blob url or file url according to environment."
   ([path] (<make-asset-url path (try (js/URL. path) (catch :default _ nil))))
   ([path ^js js-url]
-   ;; path start with "/assets"(editor) or compatible for "../assets"(whiteboards)
+   ;; path start with "/assets"(editor)
+   ;; TODO: Remove compatible for "../assets" related to whiteboards?
    (if config/publishing?
      ;; Relative path needed since assets are not under '/' if published graph is not under '/'
      (string/replace-first path #"^/" "")
      (let [repo (state/get-current-repo)
            repo-dir (config/get-repo-dir repo)
            local-asset? (common-config/local-relative-asset? path)
-           ;; Hack for path calculation
-           path (string/replace path #"^(\.\.)?/" "./")
+           ;; Hack for "../assets" path calculation
+           rpath (string/replace path #"^(\.\.)?/" "./")
            js-url? (not (nil? js-url))]
        (cond
          js-url?
          path                                               ;; just return the original
 
          (and (alias-enabled?)
-              (check-alias-path? path))
-         (resolve-asset-real-path-url (state/get-current-repo) path)
+              (check-alias-path? rpath))
+         (resolve-asset-real-path-url (state/get-current-repo) rpath)
 
-         (util/electron?)
-         (let [full-path (if local-asset?
-                           (path/path-join repo-dir path) path)]
-           ;; fullpath will be encoded
-           (path/prepend-protocol "file:" full-path))
+          (util/electron?)
+          (let [full-path (if local-asset?
+                            (path/path-join repo-dir rpath)
+                            (local-file-path->absolute-path path repo-dir))]
+            ;; fullpath will be encoded
+            (path/prepend-protocol "assets:" (protect-windows-drive-in-assets-path full-path)))
 
          :else
-         (p/let [binary (fs/read-file-raw repo-dir path {})
-                 blob (js/Blob. (array binary) (clj->js {:type "image"}))]
+         (p/let [binary (fs/read-file-raw repo-dir rpath {})
+                 svg? (string/ends-with? rpath ".svg")
+                 type (if svg? "image/svg+xml" "image")
+                 blob (js/Blob. (array binary) (clj->js {:type type}))]
            (when blob (js/URL.createObjectURL blob))))))))
 
 (defn get-file-checksum
@@ -155,15 +331,97 @@
   (-> (if (string? file) file (.arrayBuffer file))
       (p/then db-asset/<get-file-array-buffer-checksum)))
 
+(defn- field-value
+  [payload field-name]
+  (or (get payload field-name)
+      (get payload (keyword field-name))
+      (when (object? payload)
+        (aget payload field-name))))
+
+(defn- indexed-object->array
+  [payload]
+  (let [keys (->> (js/Object.keys payload)
+                  (js->clj)
+                  (filter #(re-matches #"\d+" %))
+                  (sort-by #(js/parseInt % 10)))]
+    (when (seq keys)
+      (clj->js (map #(aget payload %) keys)))))
+
+(defn- indexed-map->array
+  [payload]
+  (let [keys (->> (keys payload)
+                  (filter #(re-matches #"\d+" (str %)))
+                  (sort-by #(js/parseInt (str %) 10)))]
+    (when (seq keys)
+      (clj->js (map #(get payload %) keys)))))
+
+(defn ->uint8
+  [payload]
+  (cond
+    (and (exists? js/Blob)
+         (instance? js/Blob payload))
+    payload
+
+    (instance? js/Uint8Array payload)
+    payload
+
+    (instance? js/ArrayBuffer payload)
+    (js/Uint8Array. payload)
+
+    (and (exists? js/ArrayBuffer)
+         (.isView js/ArrayBuffer payload))
+    (js/Uint8Array. (.-buffer payload) (.-byteOffset payload) (.-byteLength payload))
+
+    (array? payload)
+    (js/Uint8Array. payload)
+
+    (sequential? payload)
+    (js/Uint8Array. (clj->js payload))
+
+    (and (= "Buffer" (field-value payload "type"))
+         (some? (field-value payload "data")))
+    (->uint8 (field-value payload "data"))
+
+    (map? payload)
+    (if-let [data (indexed-map->array payload)]
+      (js/Uint8Array. data)
+      (throw (ex-info "unsupported binary payload"
+                      {:payload-type (str (type payload))
+                       :keys (mapv str (keys payload))})))
+
+    (and (object? payload)
+         (number? (aget payload "length")))
+    (js/Uint8Array. payload)
+
+    (object? payload)
+    (if-let [data (indexed-object->array payload)]
+      (js/Uint8Array. data)
+      (throw (ex-info "unsupported binary payload"
+                      {:payload-type (str (type payload))
+                       :object-tag (try
+                                     (.call (.-toString (.-prototype js/Object)) payload)
+                                     (catch :default _ nil))
+                       :keys (try
+                               (js->clj (js/Object.keys payload))
+                               (catch :default _ nil))})))
+
+    :else
+    (throw (ex-info "unsupported binary payload"
+                    {:payload-type (str (type payload))}))))
+
 (defn <get-all-assets
   []
-  (when-let [path (config/get-current-repo-assets-root)]
-    (p/let [result (p/catch (fs/readdir path {:path-only? true})
-                            (constantly nil))]
-      (p/all (map (fn [path]
-                    (p/let [data (fs/read-file-raw path "" {})]
-                      (let [path' (util/node-path.join "assets" (util/node-path.basename path))]
-                        [path' data]))) result)))))
+  (if-let [path (config/get-current-repo-assets-root)]
+    (p/let [exists? (p/catch (fs/stat path)
+                             (constantly nil))]
+      (if exists?
+        (p/let [result (fs/readdir path {:path-only? true})]
+          (p/all (map (fn [path]
+                        (p/let [data (fs/read-file-raw path "" {})]
+                          (let [path' (util/node-path.join "assets" (util/node-path.basename path))]
+                            [path' data]))) result)))
+        (p/resolved [])))
+    (p/resolved [])))
 
 (defn ensure-assets-dir!
   [repo]
@@ -178,167 +436,32 @@
   (p/let [[repo-dir assets-dir] (ensure-assets-dir! (state/get-current-repo))]
     (path/path-join repo-dir assets-dir filename)))
 
-(defn <get-all-asset-file-paths
-  [repo]
-  (when-let [path (config/get-repo-assets-root repo)]
-    (p/catch (fs/readdir path {:path-only? true})
-             (constantly nil))))
+(defn- asset-transfer-in-progress?
+  [progress-entry]
+  (let [{:keys [loaded total]} progress-entry]
+    (and (number? loaded) (number? total) (pos? total) (not= loaded total))))
 
-(defn <read-asset
-  "Throw if asset not found"
-  [repo asset-block-id asset-type]
-  (let [repo-dir (config/get-repo-dir repo)
-        file-path (path/path-join common-config/local-assets-dir
-                                  (str asset-block-id "." asset-type))]
-    (fs/read-file-raw repo-dir file-path {})))
+(defn should-request-remote-asset-download?
+  [repo asset-block file-ready? progress]
+  (let [asset-uuid (:block/uuid asset-block)
+        asset-type (:logseq.property.asset/type asset-block)
+        external-url (:logseq.property.asset/external-url asset-block)
+        remote-metadata (:logseq.property.asset/remote-metadata asset-block)
+        progress-entry (get progress (str asset-uuid))]
+    (and (seq repo)
+         remote-metadata
+         asset-uuid
+         (seq asset-type)
+         (string/blank? external-url)
+         (not file-ready?)
+         (not (asset-transfer-in-progress? progress-entry)))))
 
-(defn <get-asset-file-metadata
-  [repo asset-block-id asset-type]
-  (-> (p/let [file (<read-asset repo asset-block-id asset-type)
-              blob (js/Blob. (array file) (clj->js {:type "image"}))
-              checksum (get-file-checksum blob)]
-        {:checksum checksum})
-      (p/catch (constantly nil))))
-
-(defn <write-asset
-  [repo asset-block-id asset-type data]
-  (let [asset-block-id-str (str asset-block-id)
-        repo-dir (config/get-repo-dir repo)
-        file-path (path/path-join common-config/local-assets-dir
-                                  (str asset-block-id-str "." asset-type))]
-    (p/do!
-     (fs/write-plain-text-file! repo repo-dir file-path data {})
-     (state/update-state!
-      :assets/asset-file-write-finish
-      (fn [m] (assoc-in m [repo asset-block-id-str] (common-util/time-ms)))))))
-
-(comment
-  ;; en/decrypt assets
-  (def repo (state/get-current-repo))
-  (p/let [aes-key (crypt/<generate-aes-key)
-          asset (<read-asset repo "6903201e-9573-4914-ae88-7d3f1d095d1f" "png")
-          encrypted-asset (crypt/<encrypt-uint8array aes-key asset)
-          decrypted-asset (crypt/<decrypt-uint8array aes-key encrypted-asset)]
-    (def asset asset)
-    (def xxxx encrypted-asset)
-    (prn :decrypted (.-length decrypted-asset)
-         :origin (.-length asset))))
-
-(defn <unlink-asset
-  [repo asset-block-id asset-type]
-  (let [file-path (path/path-join (config/get-repo-dir repo)
-                                  common-config/local-assets-dir
-                                  (str asset-block-id "." asset-type))]
-    (p/catch (fs/unlink! repo file-path {}) (constantly nil))))
-
-(defn new-task--rtc-upload-asset
-  [repo aes-key asset-block-uuid-str asset-type checksum put-url]
-  (assert (and asset-type checksum))
-  (m/sp
-    (let [asset-file (try (c.m/<? (<read-asset repo asset-block-uuid-str asset-type))
-                          (catch :default e
-                            (log/info :read-asset e)
-                            (throw (ex-info "read-asset failed" {:type :rtc.exception/read-asset-failed} e))))
-          asset-file* (if (not aes-key)
-                        asset-file
-                        (ldb/write-transit-str
-                         (c.m/<? (crypt/<encrypt-uint8array aes-key asset-file))))
-          *progress-flow (atom nil)
-          http-task (http/put put-url {:headers {"x-amz-meta-checksum" checksum
-                                                 "x-amz-meta-type" asset-type}
-                                       :body asset-file*
-                                       :with-credentials? false
-                                       :*progress-flow *progress-flow})]
-      (c.m/run-task :upload-asset-progress
-        (m/reduce (fn [_ v]
-                    (state/update-state!
-                     :rtc/asset-upload-download-progress
-                     (fn [m] (assoc-in m [repo asset-block-uuid-str] v))))
-                  @*progress-flow)
-        :succ (constantly nil))
-      (let [{:keys [status] :as r} (m/? http-task)]
-        (when-not (http/unexceptional-status? status)
-          (throw (ex-info "upload-asset failed"
-                          {:type :rtc.exception/upload-asset-failed :data (dissoc r :body)})))))))
-
-(defn new-task--rtc-download-asset
-  [repo aes-key asset-block-uuid-str asset-type get-url]
-  (m/sp
-    (let [*progress-flow (atom nil)
-          http-task (http/get get-url {:with-credentials? false
-                                       :response-type :array-buffer
-                                       :*progress-flow *progress-flow})
-          progress-canceler
-          (c.m/run-task :download-asset-progress
-            (m/reduce (fn [_ v]
-                        (state/update-state!
-                         :rtc/asset-upload-download-progress
-                         (fn [m] (assoc-in m [repo asset-block-uuid-str] v))))
-                      @*progress-flow)
-            :succ (constantly nil))]
-      (try
-        (let [{:keys [status body] :as r} (m/? http-task)]
-          (if-not (http/unexceptional-status? status)
-            (throw (ex-info "download asset failed"
-                            {:type :rtc.exception/download-asset-failed :data (dissoc r :body)}))
-            (let [asset-file
-                  (if (not aes-key)
-                    body
-                    (try
-                      (let [asset-file-untransited (ldb/read-transit-str (.decode (js/TextDecoder.) body))]
-                        (c.m/<? (crypt/<decrypt-uint8array aes-key asset-file-untransited)))
-                      (catch js/SyntaxError _
-                        body)
-                      (catch :default e
-                        ;; if decrypt failed, write origin-body
-                        (if (= "decrypt-uint8array" (ex-message e))
-                          body
-                          (throw e)))))]
-              (c.m/<? (<write-asset repo asset-block-uuid-str asset-type asset-file))
-              nil)))
-        (catch Cancelled e
-          (progress-canceler)
-          (throw e))))))
-
-(def-thread-api :thread-api/unlink-asset
-  [repo asset-block-id asset-type]
-  (<unlink-asset repo asset-block-id asset-type))
-
-(def-thread-api :thread-api/get-all-asset-file-paths
-  [repo]
-  (<get-all-asset-file-paths repo))
-
-(def-thread-api :thread-api/get-asset-file-metadata
-  [repo asset-block-id asset-type]
-  (<get-asset-file-metadata repo asset-block-id asset-type))
-
-(def-thread-api :thread-api/rtc-upload-asset
-  [repo exported-aes-key asset-block-uuid-str asset-type checksum put-url]
-  (m/sp
-    (let [aes-key (when exported-aes-key (c.m/<? (crypt/<import-aes-key exported-aes-key)))]
-      (m/? (new-task--rtc-upload-asset repo aes-key asset-block-uuid-str asset-type checksum put-url)))))
-
-(def-thread-api :thread-api/rtc-download-asset
-  [repo exported-aes-key asset-block-uuid-str asset-type get-url]
-  (m/sp
-    (let [aes-key (when exported-aes-key (c.m/<? (crypt/<import-aes-key exported-aes-key)))]
-      (m/? (new-task--rtc-download-asset repo aes-key asset-block-uuid-str asset-type get-url)))))
-
-(comment
-  ;; read asset
-  (p/let [repo "logseq_db_demo"
-          ;; Existing asset block's id
-          asset-block-id-str "672c5a1d-8171-4259-9f35-470c3c67e37f"
-          asset-type "png"
-          data (<read-asset repo asset-block-id-str asset-type)]
-    (js/console.dir data))
-
-  ;; write asset
-  (p/let [repo "logseq_db_demo"
-          ;; Existing asset block's id
-          asset-block-id-str "672c5a1d-8171-4259-9f35-470c3c67e37f"
-          asset-type "png"
-          data (<read-asset repo asset-block-id-str asset-type)
-          new-asset-id (random-uuid)
-          result (<write-asset repo new-asset-id asset-type data)]
-    (js/console.dir result)))
+(defn maybe-request-remote-asset-download!
+  [repo asset-block file-ready?]
+  (let [progress (get (or (state/get-state :rtc/asset-upload-download-progress) {}) repo)]
+    (when (should-request-remote-asset-download? repo asset-block file-ready? progress)
+      (state/<invoke-db-worker
+       :thread-api/db-sync-request-asset-download
+       repo
+       (:block/uuid asset-block))
+      true)))

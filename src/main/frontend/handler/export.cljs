@@ -1,70 +1,137 @@
 (ns ^:no-doc frontend.handler.export
   (:require ["/frontend/utils" :as utils]
             [clojure.string :as string]
+            [electron.ipc :as ipc]
             [frontend.config :as config]
-            [frontend.db :as db]
+            [frontend.context.i18n :refer [t]]
             [frontend.extensions.zip :as zip]
+            [frontend.fs :as fs]
             [frontend.handler.assets :as assets-handler]
             [frontend.handler.export.common :as export-common-handler]
             [frontend.handler.notification :as notification]
-            [frontend.idb :as idb]
+            [frontend.common.idb :as idb]
             [frontend.persist-db :as persist-db]
             [frontend.state :as state]
             [frontend.util :as util]
             [goog.dom :as gdom]
             [logseq.db :as ldb]
             [logseq.db.common.sqlite :as common-sqlite]
-            [logseq.publishing.html :as publish-html]
+            [logseq.common.path :as path]
             [promesa.core :as p]))
+
+(defn- publishing-export-options
+  [repo]
+  {:repo repo
+   :app-state (assoc (select-keys (state/get-state)
+                                  [:ui/theme
+                                   :ui/sidebar-collapsed-blocks])
+                     :git/current-repo repo)
+   :repo-config (get-in (state/get-state) [:config repo])})
 
 (defn download-repo-as-html!
   "download public pages as html"
   [repo]
-  (when-let [db (db/get-db repo)]
-    (let [{:keys [asset-filenames html]}
-          (publish-html/build-html db
-                                   {:repo repo
-                                    :app-state (select-keys @state/state
-                                                            [:ui/theme
-                                                             :ui/sidebar-collapsed-blocks])
-                                    :repo-config (get-in @state/state [:config repo])
-                                    :db-graph? true})
-          html-str     (str "data:text/html;charset=UTF-8,"
-                            (js/encodeURIComponent html))]
-      (if (util/electron?)
-        (js/window.apis.exportPublishAssets
-         html
-         (config/get-repo-dir repo)
-         (clj->js asset-filenames)
-         (util/mocked-open-dir-path))
+  (p/let [{:keys [asset-filenames html]}
+          (state/<invoke-db-worker :thread-api/build-publishing-html repo (publishing-export-options repo))]
+    (when html
+      (let [html-str (str "data:text/html;charset=UTF-8,"
+                          (js/encodeURIComponent html))]
+        (if (util/electron?)
+          (js/window.apis.exportPublishAssets
+           html
+           (config/get-repo-dir repo)
+           (clj->js asset-filenames)
+           (util/mocked-open-dir-path))
 
-        (when-let [anchor (gdom/getElement "download-as-html")]
-          (.setAttribute anchor "href" html-str)
-          (.setAttribute anchor "download" "index.html")
-          (.click anchor))))))
-
-(defn db-based-export-repo-as-zip!
-  [repo]
-  (p/let [db-data (persist-db/<export-db repo {:return-data? true})
-          filename "db.sqlite"
-          repo-name (common-sqlite/sanitize-db-name repo)
-          assets (assets-handler/<get-all-assets)
-          files (cons [filename db-data] assets)
-          zipfile (zip/make-zip repo-name files repo)]
-    (when-let [anchor (gdom/getElement "download-as-zip")]
-      (.setAttribute anchor "href" (js/window.URL.createObjectURL zipfile))
-      (.setAttribute anchor "download" (.-name zipfile))
-      (.click anchor))))
-
-(defn export-repo-as-zip!
-  [repo]
-  (db-based-export-repo-as-zip! repo))
+          (when-let [anchor (gdom/getElement "download-as-html")]
+            (.setAttribute anchor "href" html-str)
+            (.setAttribute anchor "download" "index.html")
+            (.click anchor)))))))
 
 (defn- file-name [repo extension]
   (-> repo
       (string/replace #"^/+" "")
       (str "_" (quot (util/time-ms) 1000))
       (str "." (string/lower-case (name extension)))))
+
+(defn- normalize-zip-entry
+  [[filename data]]
+  (try
+    [filename (assets-handler/->uint8 data)]
+    (catch :default e
+      (throw (ex-info "unsupported zip entry payload"
+                      (assoc (or (ex-data e) {})
+                             :filename filename)
+                      e)))))
+
+(defn- <export-db-binary-for-zip
+  [repo]
+  (if (util/electron?)
+    (state/<invoke-db-worker :thread-api/export-db-binary repo)
+    (persist-db/<export-db repo {:return-data? true})))
+
+(def ^:private graph-backup-folder-key :logseq.kv/graph-backup-folder)
+
+(defn- <get-key-value
+  [repo key]
+  (state/<invoke-db-worker :thread-api/get-key-value repo key))
+
+(defn- <export-zipfile-to-desktop!
+  [repo ^js zipfile]
+  (let [repo-name (common-sqlite/sanitize-db-name repo)
+        export-dir (path/path-join (config/get-repo-dir repo) "export")
+        export-path (path/path-join export-dir (file-name repo-name "zip"))]
+    (p/let [content (.arrayBuffer zipfile)
+            _ (fs/mkdir-if-not-exists export-dir)
+            _ (js/window.apis.writeFileBytes export-path content)]
+      export-path)))
+
+(defn db-based-export-repo-as-zip!
+  [repo]
+  (state/pub-event! [:dialog/export-zip (t :export/preparing-zip)])
+  (-> (p/let [db-data (<export-db-binary-for-zip repo)
+              filename "db.sqlite"
+              repo-name (common-sqlite/sanitize-db-name repo)
+              _ (state/set-state! :graph/exporting-state {:total 100
+                                                          :current-idx 20
+                                                          :current-page (t :export/collecting-assets)
+                                                          :label (t :export/exporting)})
+              assets (assets-handler/<get-all-assets)
+              files (map normalize-zip-entry
+                         (cons [filename db-data] assets))
+              _ (state/set-state! :graph/exporting-state {:total 100
+                                                          :current-idx 40
+                                                          :current-page (t :export/creating-zip)
+                                                          :label (t :export/exporting)})
+              zipfile (zip/make-zip repo-name files repo
+                                    {:compression "STORE"
+                                     :progress-fn (fn [percent]
+                                                    (let [scaled (+ 40 (* 0.6 percent))]
+                                                      (state/set-state! :graph/exporting-state
+                                                                        {:total 100
+                                                                         :current-idx (js/Math.round scaled)
+                                                                         :current-page (t :export/creating-zip)
+                                                                         :label (t :export/exporting)})))})]
+        (state/set-state! :graph/exporting-state {:total 100
+                                                  :current-idx 100
+                                                  :current-page (t :export/finalizing)
+                                                  :label (t :export/exporting)})
+        (if (util/electron?)
+          (p/let [export-path (<export-zipfile-to-desktop! repo zipfile)]
+            (notification/show! (t :export/zip-exported export-path) :success false))
+          (when-let [anchor (gdom/getElement "download-as-zip")]
+            (.setAttribute anchor "href" (js/window.URL.createObjectURL zipfile))
+            (.setAttribute anchor "download" (.-name zipfile))
+            (.click anchor))))
+      (p/catch (fn [error]
+                 (js/console.error error)
+                 (notification/show! (t :export/zip-error) :error)))
+      (p/finally (fn []
+                   (state/pub-event! [:dialog/close-export-zip])))))
+
+(defn export-repo-as-zip!
+  [repo]
+  (db-based-export-repo-as-zip! repo))
 
 (defn export-repo-as-debug-transit!
   [repo]
@@ -79,16 +146,31 @@
 
 (defn export-repo-as-sqlite-db!
   [repo]
-  (->
-   (p/let [data (persist-db/<export-db repo {:return-data? true})
-           filename (file-name repo "sqlite")
-           url (js/URL.createObjectURL (js/Blob. #js [data]))]
-     (when-let [anchor (gdom/getElement "download-as-sqlite-db")]
-       (.setAttribute anchor "href" url)
-       (.setAttribute anchor "download" filename)
-       (.click anchor)))
-   (p/catch (fn [error]
-              (js/console.error error)))))
+  (let [filename (file-name repo "sqlite")]
+    (->
+     (if (util/electron?)
+       (p/let [result (ipc/ipc :db-export-as repo filename)
+               path (or (:path result) (some-> result .-path))]
+         (when path
+           (notification/show! (t :export/sqlite-db-exported path) :success false)))
+       (p/let [data (persist-db/<export-db repo {:return-data? true})]
+         (if (fn? (.-showSaveFilePicker js/window))
+           (p/let [handle (.showSaveFilePicker
+                           js/window
+                           #js {:suggestedName filename
+                                :types #js [#js {:description "SQLite"
+                                                 :accept #js {"application/vnd.sqlite3" #js [".sqlite"]}}]})
+                   writable (.createWritable handle)
+                   _ (.write writable data)]
+             (.close writable))
+           (let [url (js/URL.createObjectURL (js/Blob. #js [data]))]
+             (when-let [anchor (gdom/getElement "download-as-sqlite-db")]
+               (.setAttribute anchor "href" url)
+               (.setAttribute anchor "download" filename)
+               (.click anchor))))))
+     (p/catch (fn [error]
+                (when-not (= "AbortError" (.-name error))
+                  (js/console.error error)))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Export to roam json ;;
@@ -134,62 +216,67 @@
   [repo]
   (p/let [result (utils/openDirectory #js {:mode "readwrite"})
           handle (first result)
-          folder-name (.-name handle)]
+          folder-name (.-name handle)
+          _ (idb/set-item!
+             (str "handle/" (js/btoa repo) "/" folder-name) handle)
+          _ (state/<invoke-db-worker :thread-api/transact
+                                     repo
+                                     [(ldb/kv graph-backup-folder-key folder-name)]
+                                     nil
+                                     nil)]
     (js/console.dir handle)
-    (idb/set-item!
-     (str "handle/" (js/btoa repo) "/" folder-name) handle)
-    (db/transact! [(ldb/kv :logseq.kv/graph-backup-folder folder-name)])
     [folder-name handle]))
 
 (defn- web-backup-db-graph
   [repo]
   (when (and repo (= repo (state/get-current-repo)))
-    (when-let [backup-folder (ldb/get-key-value (db/get-db repo) :logseq.kv/graph-backup-folder)]
-      ;; ensure file handle exists
-      ;; ask user to choose a folder again when access expires
-      (p/let [handle (try
-                       (idb/get-item (str "handle/" (js/btoa repo) "/" backup-folder))
-                       (catch :default _e
-                         (throw (ex-info "Backup file handle no longer exists" {:repo repo}))))
-              [_folder handle] (when handle
-                                 (try
-                                   (utils/verifyPermission handle true)
-                                   [backup-folder handle]
-                                   (catch :default e
-                                     (js/console.error e)
-                                     (choose-backup-folder repo))))
-              repo-name (common-sqlite/sanitize-db-name repo)]
-        (if handle
-          (->
-           (p/let [graph-dir-handle (.getDirectoryHandle handle repo-name #js {:create true})
-                   backups-handle (.getDirectoryHandle graph-dir-handle "backups" #js {:create true})
-                   backup-handle ^js (.getFileHandle graph-dir-handle "db.sqlite" #js {:create true})
-                   file ^js (.getFile backup-handle)
-                   file-content (.text file)
-                   data (persist-db/<export-db repo {:return-data? true})
-                   decoded-content (.decode (js/TextDecoder.) data)]
-             (if (= file-content decoded-content)
-               (do
-                 (println "Graph has not been updated since last export.")
-                 :graph-not-changed)
-               (p/do!
-                (when (> (.-size file) 0)
-                  (.move backup-handle backups-handle (str (util/time-ms) ".db.sqlite")))
-                (truncate-old-versioned-files! backups-handle)
-                (p/let [new-backup-handle ^js (.getFileHandle graph-dir-handle "db.sqlite" #js {:create true})]
-                  (utils/writeFile new-backup-handle data))
-                (println "Successfully created a backup for" repo-name "at" (str (js/Date.)) ".")
-                true)))
-           (p/catch (fn [error]
-                      (js/console.error error))))
-          (p/do!
-            ;; handle cleared
-           (notification/show! "DB backup failed, please go to Export and specify a backup folder." :error)
-           false))))))
+    (p/let [backup-folder (<get-key-value repo graph-backup-folder-key)]
+      (when backup-folder
+        ;; ensure file handle exists
+        ;; ask user to choose a folder again when access expires
+        (p/let [handle (try
+                         (idb/get-item (str "handle/" (js/btoa repo) "/" backup-folder))
+                         (catch :default _e
+                           (throw (ex-info "Backup file handle no longer exists" {:repo repo}))))
+                [_folder handle] (when handle
+                                   (try
+                                     (utils/verifyPermission handle true)
+                                     [backup-folder handle]
+                                     (catch :default e
+                                       (js/console.error e)
+                                       (choose-backup-folder repo))))
+                repo-name (common-sqlite/sanitize-db-name repo)]
+          (if handle
+            (->
+             (p/let [graph-dir-handle (.getDirectoryHandle handle repo-name #js {:create true})
+                     backups-handle (.getDirectoryHandle graph-dir-handle "backups" #js {:create true})
+                     backup-handle ^js (.getFileHandle graph-dir-handle "db.sqlite" #js {:create true})
+                     file ^js (.getFile backup-handle)
+                     file-content (.text file)
+                     data (persist-db/<export-db repo {:return-data? true})
+                     decoded-content (.decode (js/TextDecoder.) data)]
+               (if (= file-content decoded-content)
+                 (do
+                   (println "Graph has not been updated since last export.")
+                   :graph-not-changed)
+                 (p/do!
+                  (when (> (.-size file) 0)
+                    (.move backup-handle backups-handle (str (util/time-ms) ".db.sqlite")))
+                  (truncate-old-versioned-files! backups-handle)
+                  (p/let [new-backup-handle ^js (.getFileHandle graph-dir-handle "db.sqlite" #js {:create true})]
+                    (utils/writeFile new-backup-handle data))
+                  (println "Successfully created a backup for" repo-name "at" (str (js/Date.)) ".")
+                  true)))
+             (p/catch (fn [error]
+                        (js/console.error error))))
+            (p/do!
+              ;; handle cleared
+             (notification/show! (t :export/db-backup-error) :error)
+             false)))))))
 
 (defn backup-db-graph
   [repo]
-  (when-not (util/capacitor?)
+  (when util/web-platform?
     (web-backup-db-graph repo)))
 
 (defonce *backup-interval (atom nil))
@@ -202,11 +289,12 @@
   [repo]
   (when (and
          util/web-platform?
-         (not (util/capacitor?))
-         (ldb/get-key-value (db/get-db repo) :logseq.kv/graph-backup-folder))
-    (cancel-db-backup!)
+         (not (util/capacitor?)))
+    (p/let [backup-folder (<get-key-value repo graph-backup-folder-key)]
+      (when backup-folder
+        (cancel-db-backup!)
 
-    ;; run backup every hour
-    (let [interval (js/setInterval #(backup-db-graph repo)
-                                   (* 1 60 60 1000))]
-      (reset! *backup-interval interval))))
+        ;; run backup every hour
+        (let [interval (js/setInterval #(backup-db-graph repo)
+                                       (* 1 60 60 1000))]
+          (reset! *backup-interval interval))))))

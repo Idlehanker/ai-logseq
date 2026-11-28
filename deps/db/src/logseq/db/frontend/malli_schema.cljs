@@ -3,6 +3,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as string]
             [datascript.core :as d]
+            [datascript.impl.entity :as de]
             [logseq.db.common.entity-plus :as entity-plus]
             [logseq.db.common.order :as db-order]
             [logseq.db.frontend.class :as db-class]
@@ -125,7 +126,9 @@
    #{:logseq.property/created-from-property :logseq.property/value
      :logseq.property.history/scalar-value :logseq.property.history/block
      :logseq.property.history/property :logseq.property.history/ref-value
-     :logseq.property.class/extends}))
+     :logseq.property.class/extends
+     :logseq.property.reaction/emoji-id
+     :logseq.property.reaction/target}))
 
 (defn- property-entity->map
   "Provide the minimal number of property attributes to validate the property
@@ -280,13 +283,15 @@
   [[:block/uuid :uuid]
    [:block/created-at :int]
    [:block/updated-at :int]
+   [:logseq.property/deleted-at {:optional true} :int]
    ;; Injected by update-properties-in-ents
    [:block/properties {:optional true} block-properties]
    [:block/tags {:optional true} block-tags]
    [:block/refs {:optional true} [:set :int]]
    [:block/tx-id {:optional true} :int]
    [:block/collapsed? {:optional true} :boolean]
-   [:block/warning {:optional true} [:keyword]]])
+   [:block/warning {:optional true} [:keyword]]
+   [:logseq.property/created-by-ref {:optional true} :int]])
 
 (def page-attrs
   "Common attributes for pages"
@@ -375,11 +380,11 @@
                        (let [ident (:db/ident m)]
 
                          (cond
-                           (or (some->> ident db-property/logseq-property?)
+                           (or (and ident (db-property/logseq-property? ident))
                                (contains? db-property/db-attribute-properties (:db/ident m)))
                            :internal
 
-                           (some->> ident db-property/plugin-property?)
+                           (and ident (db-property/plugin-property? ident))
                            :plugin
 
                            :else
@@ -408,6 +413,7 @@
    [:block/link {:optional true} :int]
    [:logseq.property/created-from-property {:optional true} :int]])
 
+;; TODO: Remove deprecated
 (def whiteboard-block
   "A (shape) block for whiteboard"
   (vec
@@ -429,8 +435,20 @@
     (remove #(#{:block/title :logseq.property/created-from-property} (first %)) block-attrs)
     page-or-block-attrs)))
 
+(def reaction-entity
+  "A reaction entity referencing a target node"
+  (vec
+   [:map {:error/path ["reaction-entity"]}
+    [:block/uuid :uuid]
+    [:logseq.property.reaction/emoji-id :string]
+    [:logseq.property.reaction/target :int]
+    [:block/created-at :int]
+    [:block/tx-id {:optional true} :int]
+    [:block/properties {:optional true} block-properties]
+    [:block/refs {:optional true} [:set :int]]]))
+
 (def property-history-block*
-  [:map
+  [:map {:error/path ["property-history-block"]}
    [:block/uuid :uuid]
    [:block/created-at :int]
    [:block/updated-at {:optional true} :int]
@@ -438,6 +456,7 @@
    [:logseq.property.history/property :int]
    [:logseq.property.history/ref-value {:optional true} :int]
    [:logseq.property.history/scalar-value {:optional true} :any]
+   [:block/properties {:optional true} block-properties]
    [:block/tx-id {:optional true} :int]])
 
 (def property-history-block
@@ -494,7 +513,8 @@
      [:logseq.property.asset/checksum :string]
      [:logseq.property.asset/size :int]
      [:logseq.property.asset/width {:optional true} :int]
-     [:logseq.property.asset/height {:optional true} :int]]
+     [:logseq.property.asset/height {:optional true} :int]
+     [:logseq.property.asset/align {:optional true} :keyword]]
     block-attrs
     page-or-block-attrs)))
 
@@ -526,17 +546,29 @@
    [:block/created-at {:optional true} :int]
    [:block/updated-at {:optional true} :int]])
 
+(defn- whiteboard?
+  [entity]
+  (when (or (map? entity) (de/entity? entity))
+    (some (fn [t]
+            (or (keyword-identical? (:db/ident t) :logseq.class/Whiteboard)
+                (keyword-identical? t :logseq.class/Whiteboard)))
+          (:block/tags entity))))
+
 (defn entity-dispatch-key [db ent]
   (let [d (if (:block/uuid ent) (d/entity db [:block/uuid (:block/uuid ent)]) ent)
         ;; order matters as some block types are a subset of others e.g. :whiteboard
         dispatch-key (cond
+                       (:logseq.property.reaction/target d)
+                       :reaction-entity
                        (entity-util/property? d)
                        :property
                        (entity-util/class? d)
                        :class
-                       (entity-util/hidden? d)
+                       (and (entity-util/page? d)
+                            (true? (:logseq.property/hide? d)))
                        :hidden
-                       (entity-util/whiteboard? d)
+                       ;; TODO: Remove deprecated
+                       (whiteboard? d)
                        :normal-page
                        (entity-util/page? d)
                        :normal-page
@@ -565,6 +597,7 @@
     :class class-page
     :hidden hidden-page
     :normal-page normal-page
+    :reaction-entity reaction-entity
     :property-history-block property-history-block
     :closed-value-block closed-value-block
     :property-value-block property-value-block

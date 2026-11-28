@@ -1,88 +1,47 @@
-import * as CSS from 'csstype'
+import type * as CSS from 'csstype'
 
 import EventEmitter from 'eventemitter3'
 import { LSPluginCaller } from './LSPlugin.caller'
 import { LSPluginExperiments } from './modules/LSPlugin.Experiments'
 import { IAsyncStorage, LSPluginFileStorage } from './modules/LSPlugin.Storage'
-import { LSPluginRequest } from './modules/LSPlugin.Request'
+import { LSPluginNet } from './modules/LSPlugin.Net'
+import type {
+  IPluginSearchServiceHooks,
+  SettingSchemaDesc,
+  StyleOptions,
+  StyleString,
+  Theme,
+  ThemeMode,
+  UIOptions,
+  UISlotIdentity,
+} from './LSPlugin.types'
+
+export type {
+  ILSPluginThemeManager,
+  IPluginSearchServiceHooks,
+  LegacyTheme,
+  LSPluginPkgConfig,
+  PluginLocalIdentity,
+  SearchBlockItem,
+  SearchFileItem,
+  SearchIndiceInitStatus,
+  SearchPageItem,
+  SettingSchemaDesc,
+  StyleOptions,
+  StyleString,
+  Theme,
+  ThemeMode,
+  UIBaseOptions,
+  UIContainerAttrs,
+  UIOptions,
+  UIPathIdentity,
+  UIPathOptions,
+  UISlotIdentity,
+  UISlotOptions,
+} from './LSPlugin.types'
 
 export type WithOptional<T, K extends keyof T> = Omit<T, K> &
   Partial<Pick<T, K>>
-
-export type PluginLocalIdentity = string
-
-export type ThemeMode = 'light' | 'dark'
-
-export interface LegacyTheme {
-  name: string
-  url: string
-  description?: string
-  mode?: ThemeMode
-  pid: PluginLocalIdentity
-}
-
-export interface Theme extends LegacyTheme {
-  mode: ThemeMode
-}
-
-export type StyleString = string
-export type StyleOptions = {
-  key?: string
-  style: StyleString
-}
-
-export type UIContainerAttrs = {
-  draggable: boolean
-  resizable: boolean
-}
-
-export type UIBaseOptions = {
-  key?: string
-  replace?: boolean
-  template: string | null
-  style?: CSS.Properties
-  attrs?: Record<string, string>
-  close?: 'outside' | string
-  reset?: boolean // reset slot content or not
-}
-
-export type UIPathIdentity = {
-  /**
-   * DOM selector
-   */
-  path: string
-}
-
-export type UISlotIdentity = {
-  /**
-   * Slot key
-   */
-  slot: string
-}
-
-export type UISlotOptions = UIBaseOptions & UISlotIdentity
-
-export type UIPathOptions = UIBaseOptions & UIPathIdentity
-
-export type UIOptions = UIBaseOptions | UIPathOptions | UISlotOptions
-
-export interface LSPluginPkgConfig {
-  id: PluginLocalIdentity
-  main: string
-  entry: string // alias of main
-  title: string
-  mode: 'shadow' | 'iframe'
-  themes: Theme[]
-  icon: string
-  /**
-   * Alternative entrypoint for development.
-   */
-  devEntry: string
-  /**
-   * For legacy themes, do not use.
-   */
-  theme: unknown
-}
 
 export interface LSPluginBaseInfo {
   /**
@@ -123,6 +82,7 @@ export type IUserConditionSlotHook<C = any, E = any> = (
 export type EntityID = number
 export type BlockUUID = string
 export type BlockUUIDTuple = ['uuid', BlockUUID]
+export type RendererKey = string
 
 export type IEntityID = { id: EntityID; [key: string]: any }
 export type IBatchBlock = {
@@ -250,6 +210,32 @@ export type SimpleCommandCallback<E = any> = (e: IHookEvent & E) => void
 export type BlockCommandCallback = (
   e: IHookEvent & { uuid: BlockUUID }
 ) => Promise<void>
+export type CommandPlacement =
+  | 'palette'
+  | 'shortcut'
+  | 'slash'
+  | 'block-context-menu'
+  | 'highlight-context-menu'
+  | 'page-menu'
+  | 'simple'
+export type CommandContext<E = any> = IHookEvent & E & Record<string, any>
+export type CommandCallback<E = any> = (e: CommandContext<E>) => unknown
+export type CommandUnregister = () => void
+export type CommandWhen = string | Array<string>
+export type CommandRegisterOptions = {
+  key?: string
+  title?: string
+  label?: string
+  desc?: string
+  handler?: CommandCallback | BlockCommandCallback | Array<SlashCommandAction>
+  when?: CommandWhen
+  placement?: CommandPlacement
+  placements?: Array<CommandPlacement>
+  keybinding?: SimpleCommandKeybinding | string
+  extras?: Record<string, any>
+  type?: string
+  palette?: boolean
+}
 export type BlockCursorPosition = {
   left: number
   top: number
@@ -263,17 +249,6 @@ export type SimpleCommandKeybinding = {
   mode?: 'global' | 'non-editing' | 'editing'
   binding: Keybinding
   mac?: string // special for Mac OS
-}
-
-export type SettingSchemaDesc = {
-  key: string
-  type: 'string' | 'number' | 'boolean' | 'enum' | 'object' | 'heading'
-  default: string | number | boolean | Array<any> | object | null
-  title: string
-  description: string // support markdown
-  inputAs?: 'color' | 'date' | 'datetime-local' | 'range' | 'textarea'
-  enumChoices?: Array<string>
-  enumPicker?: 'select' | 'radio' | 'checkbox' // default: select
 }
 
 export type ExternalCommandType =
@@ -315,51 +290,13 @@ export type ExternalCommandType =
   | 'logseq.ui/toggle-theme'
   | 'logseq.ui/toggle-wide-mode'
 
-export type UserProxyNSTags = 'app' | 'editor' | 'db' | 'git' | 'ui' | 'assets' | 'utils'
-
-export type SearchIndiceInitStatus = boolean
-export type SearchBlockItem = {
-  id: EntityID
-  uuid: BlockIdentity
-  content: string
-  page: EntityID
-}
-export type SearchPageItem = string
-export type SearchFileItem = string
+export type UserProxyNSTags = 'app' | 'editor' | 'db' | 'git' | 'ui' | 'assets' | 'utils' | 'commands'
 
 export type PropertySchema = {
   type: 'default' | 'number' | 'node' | 'date' | 'checkbox' | 'url' | string,
   cardinality: 'many' | 'one',
   hide: boolean
   public: boolean
-}
-
-export interface IPluginSearchServiceHooks {
-  name: string
-  options?: Record<string, any>
-
-  onQuery: (
-    graph: string,
-    key: string,
-    opts: Partial<{ limit: number }>
-  ) => Promise<{
-    graph: string
-    key: string
-    blocks?: Array<Partial<SearchBlockItem>>
-    pages?: Array<SearchPageItem>
-    files?: Array<SearchFileItem>
-  }>
-
-  onIndiceInit: (graph: string) => Promise<SearchIndiceInitStatus>
-  onIndiceReset: (graph: string) => Promise<void>
-  onBlocksChanged: (
-    graph: string,
-    changes: {
-      added: Array<SearchBlockItem>
-      removed: Array<EntityID>
-    }
-  ) => Promise<void>
-  onGraphRemoved: (graph: string, opts?: {}) => Promise<any>
 }
 
 /**
@@ -389,7 +326,7 @@ export interface IAppProxy {
       keybinding?: SimpleCommandKeybinding
     },
     action: SimpleCommandCallback
-  ) => void
+  ) => CommandUnregister | false
 
   registerCommandPalette: (
     opts: {
@@ -398,7 +335,7 @@ export interface IAppProxy {
       keybinding?: SimpleCommandKeybinding
     },
     action: SimpleCommandCallback
-  ) => void
+  ) => CommandUnregister | false
 
   /**
    * Supported key names
@@ -415,7 +352,7 @@ export interface IAppProxy {
       desc: string
       extras: Record<string, any>
     }>
-  ) => void
+  ) => CommandUnregister | false
 
   /**
    * Supported all registered palette commands
@@ -487,6 +424,11 @@ export interface IAppProxy {
     params?: Record<string, any>,
     query?: Record<string, any>
   ) => void
+  getCurrentRoute: () => Promise<{
+    path: string
+    parameters: Record<string, any>
+    template: string
+  }>
 
   // templates
   getTemplate: (name: string) => Promise<BlockEntity | null>
@@ -513,7 +455,7 @@ export interface IAppProxy {
   registerPageMenuItem: (
     tag: string,
     action: (e: IHookEvent & { page: string }) => void
-  ) => void
+  ) => CommandUnregister | false
 
   // hook events
   onCurrentGraphChanged: IUserHook
@@ -569,6 +511,33 @@ export interface IAppProxy {
 }
 
 /**
+ * Unified command bus APIs.
+ */
+export interface ICommandsProxy {
+  /**
+   * Register a plugin command with one or more placements.
+   *
+   * v1 keeps compatibility with the existing command APIs by mapping placements
+   * to palette commands, shortcuts, slash commands, and context-menu entries.
+   * `when` is stored as command metadata for future host-side evaluation.
+   */
+  register: (
+    id: string,
+    options: CommandRegisterOptions,
+    action?: CommandCallback | BlockCommandCallback | Array<SlashCommandAction>
+  ) => CommandUnregister | false
+
+  /**
+   * Execute a built-in or plugin command.
+   *
+   * Built-in commands use the existing `logseq.*` ids. Plugin commands can be
+   * addressed as `plugin-id/key`, `plugin-id.commands.key`, or a local command
+   * key registered by the current plugin.
+   */
+  execute: (id: string, ...args: Array<any>) => Promise<unknown>
+}
+
+/**
  * Editor related APIs
  */
 export interface IEditorProxy extends Record<string, any> {
@@ -598,7 +567,7 @@ export interface IEditorProxy extends Record<string, any> {
   registerSlashCommand: (
     tag: string,
     action: BlockCommandCallback | Array<SlashCommandAction>
-  ) => unknown
+  ) => CommandUnregister | false
 
   /**
    * register a custom command in the block context menu (triggered by right-clicking the block dot)
@@ -608,7 +577,7 @@ export interface IEditorProxy extends Record<string, any> {
   registerBlockContextMenuItem: (
     label: string,
     action: BlockCommandCallback
-  ) => unknown
+  ) => CommandUnregister | false
 
   /**
    * Current it's only available for pdf viewer
@@ -622,7 +591,7 @@ export interface IEditorProxy extends Record<string, any> {
     opts?: {
       clearSelection: boolean
     }
-  ) => unknown
+  ) => CommandUnregister | false
 
   // block related APIs
 
@@ -639,6 +608,7 @@ export interface IEditorProxy extends Record<string, any> {
   getEditingBlockContent: () => Promise<string>
 
   getCurrentPage: () => Promise<PageEntity | BlockEntity | null>
+  getTodayPage: () => Promise<PageEntity | null>
 
   getCurrentBlock: () => Promise<BlockEntity | null>
 
@@ -768,6 +738,12 @@ export interface IEditorProxy extends Record<string, any> {
 
   deletePage: (pageName: BlockPageName) => Promise<void>
 
+  deleteRecycledPagePermanently: (
+    page: PageIdentity | EntityID
+  ) => Promise<boolean | null>
+
+  restorePage: (page: PageIdentity | EntityID) => Promise<boolean | null>
+
   renamePage: (oldName: string, newName: string) => Promise<void>
 
   getAllPages: (repo?: string) => Promise<PageEntity[] | null>
@@ -778,7 +754,7 @@ export interface IEditorProxy extends Record<string, any> {
     tagName: string,
     opts?: Partial<{
       uuid: string, // custom uuid
-      tagProperties: Array<{ name: string, schema?: Partial<PropertySchema>, properties?: {}  }>
+      tagProperties: Array<{ name: string, schema?: Partial<PropertySchema>, properties?: {} }>
     }>) => Promise<PageEntity | null>
   getTag: (nameOrIdent: string | EntityID) => Promise<PageEntity | null>
   getTagsByName: (tagName: string) => Promise<Array<PageEntity> | null>
@@ -793,6 +769,8 @@ export interface IEditorProxy extends Record<string, any> {
    * */
   setBlockIcon: (blockId: BlockIdentity, iconType: 'tabler-icon' | 'emoji', iconName: string) => Promise<void>
   removeBlockIcon: (blockId: BlockIdentity) => Promise<void>
+  addPropertyValueChoices: (propertyId: BlockIdentity, choices: Array<BlockIdentity>) => Promise<void>
+  setPropertyNodeTags: (propertyId: BlockIdentity, tagIds: Array<EntityID>) => Promise<void>
 
   prependBlockInPage: (
     page: PageIdentity,
@@ -844,6 +822,8 @@ export interface IEditorProxy extends Record<string, any> {
     value: any,
     options?: Partial<{
       reset: boolean
+      /** Treat numeric property values as entity IDs. Defaults to false (literal numbers). */
+      entityId: boolean
     }>
   ) => Promise<void>
 
@@ -858,7 +838,7 @@ export interface IEditorProxy extends Record<string, any> {
     opts?: { replaceState: boolean }
   ) => void
 
-  openInRightSidebar: (id: BlockUUID | EntityID) => void
+  openInRightSidebar: (idOrKey: BlockUUID | EntityID | RendererKey) => void
   openPDFViewer: (assetBlockIdOrFileUrl: string | EntityID) => Promise<void>
 
   /**
@@ -878,19 +858,23 @@ export interface IEditorProxy extends Record<string, any> {
  */
 export interface IDBProxy {
   /**
-   * Run a DSL query
-   * @link https://docs.logseq.com/#/page/queries
-   * @param dsl
+   * Run a DSL query. https://docs.logseq.com/#/page/queries
    */
-  q: <T = any>(dsl: string) => Promise<Array<T> | null>
+  q: <T = any>(dsl: string) => Promise<T>
 
   /**
-   * Run a datascript query
+   * Executes a datalog query through query-react,
+   * given either a regular datalog query or a simple query.
+   */
+  customQuery: <T = any>(query: string) => Promise<T>
+
+  /**
+   * Run a datascript query with parameters.
    */
   datascriptQuery: <T = any>(query: string, ...inputs: Array<any>) => Promise<T>
 
   /**
-   * Hook all transaction data of DB
+   * Hook all transaction data of DB.
    *
    * @added 0.0.2
    */
@@ -913,6 +897,14 @@ export interface IDBProxy {
       txMeta?: { outlinerOp: string; [key: string]: any }
     ) => void
   ): IUserOffHook
+
+  /**
+   * For built-in files path `logseq/custom.js`, `logseq/custom.css`, `logseq/publish.js`, `logseq/publish.css` etc.
+   * @param path
+   * @param content
+   */
+  setFileContent: (path: string, content: string) => Promise<void>
+  getFileContent: (path: string) => Promise<string | null>
 }
 
 /**
@@ -995,19 +987,6 @@ export interface IAssetsProxy {
    * @param path
    */
   builtInOpen(path: string): Promise<boolean | undefined>
-}
-
-export interface ILSPluginThemeManager {
-  get themes(): Map<PluginLocalIdentity, Theme[]>
-
-  registerTheme(id: PluginLocalIdentity, opt: Theme): Promise<void>
-
-  unregisterTheme(id: PluginLocalIdentity, effect?: boolean): Promise<void>
-
-  selectTheme(
-    opt: Theme | LegacyTheme,
-    options: { effect?: boolean; emit?: boolean }
-  ): Promise<void>
 }
 
 export type LSPluginUserEvents = 'ui:visible:changed' | 'settings:changed'
@@ -1114,10 +1093,15 @@ export interface ILSPluginUser extends EventEmitter<LSPluginUserEvents> {
   /**
    * @example https://github.com/logseq/logseq-plugin-samples/tree/master/logseq-awesome-fonts
    *
+   * Patch the current plugin settings with the provided attributes.
+   *
    * @param attrs
    */
   updateSettings(attrs: Record<string, any>): void
 
+  /**
+   * Called with full settings snapshots: `(nextSettings, previousSettings)`.
+   */
   onSettingsChanged<T = any>(cb: (a: T, b: T) => void): IUserOffHook
 
   showSettingsUI(): void
@@ -1160,13 +1144,14 @@ export interface ILSPluginUser extends EventEmitter<LSPluginUserEvents> {
   resolveResourceFullUrl(filePath: string): string
 
   App: IAppProxy
+  Commands: ICommandsProxy
   Editor: IEditorProxy
   DB: IDBProxy
   Git: IGitProxy
   UI: IUIProxy
   Assets: IAssetsProxy
 
-  Request: LSPluginRequest
+  Net: LSPluginNet
   FileStorage: LSPluginFileStorage
   Experiments: LSPluginExperiments
 }

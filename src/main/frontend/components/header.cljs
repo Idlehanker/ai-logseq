@@ -1,78 +1,135 @@
 (ns frontend.components.header
-  (:require [cljs-bean.core :as bean]
+  (:require ["react" :as react]
+            [cljs-bean.core :as bean]
             [cljs-time.coerce :as tc]
             [cljs-time.core :as t]
             [clojure.string :as string]
             [dommy.core :as d]
-            [frontend.common.missionary :as c.m]
-            [frontend.components.block :as component-block]
+            [electron.ipc :as ipc]
+            [frontend.components.avatar :as avatar]
+            [frontend.components.block.breadcrumb :as block-breadcrumb]
+            [frontend.components.block.breadcrumb-model :as breadcrumb-model]
+            [frontend.components.email :as email-component]
             [frontend.components.export :as export]
             [frontend.components.page-menu :as page-menu]
             [frontend.components.plugins :as plugins]
+            [frontend.components.repo :as repo]
             [frontend.components.right-sidebar :as sidebar]
             [frontend.components.rtc.indicator :as rtc-indicator]
             [frontend.components.server :as server]
             [frontend.components.settings :as settings]
             [frontend.components.svg :as svg]
             [frontend.config :as config]
-            [frontend.context.i18n :refer [t]]
-            [frontend.db :as db]
+            [frontend.context.i18n :as i18n :refer [t]]
+            [frontend.db.async :as db-async]
+            [frontend.db.hooks :as db-hooks]
             [frontend.handler :as handler]
-            [frontend.handler.db-based.rtc-flows :as rtc-flows]
-            [frontend.handler.db-based.vector-search-flows :as vector-search-flows]
             [frontend.handler.page :as page-handler]
             [frontend.handler.plugin :as plugin-handler]
             [frontend.handler.route :as route-handler]
             [frontend.handler.user :as user-handler]
             [frontend.mobile.util :as mobile-util]
+            [frontend.rfx :as rfx]
             [frontend.state :as state]
             [frontend.ui :as ui]
             [frontend.util :as util]
+            [frontend.util.email :as email-util]
+            [frontend.util.entity :as entity]
             [frontend.version :refer [version]]
+            [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
-            [logseq.db :as ldb]
+            [logseq.common.version :as build-version]
             [logseq.shui.hooks :as hooks]
             [logseq.shui.ui :as shui]
-            [logseq.shui.util :as shui-util]
-            [missionary.core :as m]
+            [promesa.core :as p]
             [reitit.frontend.easy :as rfe]
-            [rum.core :as rum]))
+            [io.factorhouse.hsx.core :as hsx]))
 
-(rum/defc home-button
-  < {:key-fn #(identity "home-button")}
+(hsx/defc home-button
   []
-  (shui/button-ghost-icon :home
-                          {:title (t :home)
-                           :on-click #(do
-                                        (when (mobile-util/native-iphone?)
-                                          (state/set-left-sidebar-open! false))
-                                        (route-handler/redirect-to-home!))}))
+  (ui/tooltip
+   (shui/button-ghost-icon :home
+                           {:on-click #(do
+                                         (when (mobile-util/native-iphone?)
+                                           (state/set-left-sidebar-open! false))
+                                         (route-handler/redirect-to-home!))})
+   (t :nav/home)
+   {:trigger-props {:as-child true}}))
 
-(rum/defcs rtc-collaborators <
-  rum/reactive
-  (rum/local nil ::online-users)
-  (rum/local nil ::online-users-canceler)
-  {:will-mount (fn [state]
-                 (reset!
-                  (::online-users-canceler state)
-                  (c.m/run-task :fetch-online-users
-                    (m/reduce (fn [_ v] (reset! (::online-users state) v)) rtc-flows/rtc-online-users-flow)
-                    :succ (constantly nil)))
-                 state)
-   :will-unmount (fn [state]
-                   (when @(::online-users-canceler state) (@(::online-users-canceler state)))
-                   (reset! (::online-users state) nil)
-                   state)}
-  [state]
-  (let [rtc-graph-id (ldb/get-graph-rtc-uuid (db/get-db))
-        online-users @(::online-users state)]
+(defn current-local-uploadable-graph
+  [db-rtc-uuid]
+  (let [current-repo (state/get-current-repo)]
+    (some (fn [{:keys [url] :as graph}]
+            (when (and (= current-repo url)
+                       (repo/local-uploadable-graph?
+                        (assoc graph :rtc-graph?
+                               (boolean db-rtc-uuid))))
+              graph))
+          (state/get-repos))))
+
+(defn <load-rtc-graph-uuid
+  [repo db-worker-ready?]
+  (when (and repo db-worker-ready?)
+    (state/<invoke-db-worker :thread-api/get-rtc-graph-uuid repo)))
+
+(defn- use-db-rtc-uuid
+  [repo]
+  (let [[db-rtc-uuid set-db-rtc-uuid!] (hooks/use-state nil)
+        db-worker-ready? (hooks/use-atom-value state/db-worker-ready?)]
+    (hooks/use-effect!
+     (fn []
+       (if-let [rtc-graph-uuid-request (<load-rtc-graph-uuid repo db-worker-ready?)]
+         (let [cancelled? (atom false)]
+           (-> rtc-graph-uuid-request
+               (p/then (fn [graph-uuid]
+                         (when-not @cancelled?
+                           (set-db-rtc-uuid! graph-uuid))))
+               (p/catch (fn [_] nil)))
+           #(reset! cancelled? true))
+         (do
+           (set-db-rtc-uuid! nil)
+           nil)))
+     [repo db-worker-ready?])
+    db-rtc-uuid))
+
+(defn- current-remote-rtc-graph
+  [current-repo rtc-graphs]
+  (some #(when (= current-repo (:url %)) %) rtc-graphs))
+
+(defn- rtc-indicator-visible?
+  [{:keys [current-repo rtc-graphs db-rtc-uuid rtc-state logged-in? rtc-group?]}]
+  (let [remote-graph (current-remote-rtc-graph current-repo rtc-graphs)
+        remote-graph-uuid (some-> (:GraphUUID remote-graph) str)
+        state-graph-uuid (some-> (:graph-uuid rtc-state) str)]
+    (and current-repo
+         logged-in?
+         rtc-group?
+         remote-graph
+         (or db-rtc-uuid
+             (and (seq state-graph-uuid)
+                  (= state-graph-uuid remote-graph-uuid))))))
+
+(defn local-graph-sync-button
+  [graph]
+  (ui/tooltip
+   (shui/button-ghost-icon :cloud
+                           {:class "local-graph-sync-btn"
+                            :on-click #(repo/upload-local-graph-with-confirm! graph)})
+   (t :graph/use-sync-beta)
+   {:trigger-props {:as-child true}}))
+
+(hsx/defc rtc-collaborators
+  []
+  (let [rtc-graph-id (use-db-rtc-uuid (state/get-current-repo))
+        config (rfx/use-sub [:config])
+        online-users (rfx/use-sub [:rtc/state :online-users])]
     (when rtc-graph-id
       [:div.rtc-collaborators.flex.gap-1.text-sm.bg-gray-01.items-center
        (shui/button-ghost-icon :user-plus
                                {:on-click #(shui/dialog-open!
                                             (fn []
                                               [:div.p-2.-mb-8
-                                               [:h1.text-3xl.-mt-2.-ml-2 "Collaborators:"]
+                                               [:h1.text-3xl.-mt-2.-ml-2 (t :collaboration/members)]
                                                (settings/settings-collaboration)])
                                             {:id :rtc-collaborators})})
 
@@ -80,53 +137,60 @@
          (for [{user-email :user/email
                 user-name :user/name
                 user-uuid :user/uuid} online-users
-               :let [color (shui-util/uuid-color user-uuid)]]
-           (when user-name
-             (shui/avatar
-              {:class "w-5 h-5"
-               :style {:app-region "no-drag"}
-               :title user-email}
-              (shui/avatar-fallback
-               {:style {:background-color (str color "50")
-                        :font-size 11}}
-               (some-> (subs user-name 0 2) (string/upper-case)))))))])))
+               :when user-name
+               :let [key (str "rtc-user-" (or user-uuid user-email user-name))]]
+           ^{:key key}
+           [:<>
+            (avatar/user-avatar
+             {:class "w-5 h-5"
+              :style {:app-region "no-drag"}
+              :title (email-util/display-email user-email config)
+              :name user-name
+              :uuid user-uuid
+              :fallback-props {:style {:font-size 11}}})]))])))
 
-(rum/defc left-menu-button < rum/reactive
-  < {:key-fn #(identity "left-menu-toggle-button")}
+(hsx/defc left-menu-button
   [{:keys [on-click]}]
   (ui/with-shortcut :ui/toggle-left-sidebar "bottom"
-    [:button.#left-menu.cp__header-left-menu.button.icon
-     {:title (t :header/toggle-left-sidebar)
-      :on-click on-click}
-     (ui/icon "menu-2" {:size ui/icon-size})]))
+    (shui/button-ghost-icon
+     :menu-2 {:id "left-menu"
+              :class "cp__header-left-menu"
+              :on-click on-click})
+    (t :header/toggle-left-sidebar)
+    {:trigger-props {:id "left-menu"}}))
 
 (defn bug-report-url []
   (let [ua (.-userAgent js/navigator)
         safe-ua (string/replace ua #"[^_/a-zA-Z0-9\.\(\)]+" " ")
+        installed-plugins (state/get-state :plugin/installed-plugins)
         platform (str "App Version: " version "\n"
-                      "Git Revision: " config/REVISION "\n"
+                      "Git Revision: " (build-version/revision) "\n"
                       "Platform: " safe-ua "\n"
                       "Language: " (.-language js/navigator) "\n"
                       "Plugins: " (string/join ", " (map (fn [[k v]]
                                                            (str (name k) " (" (:version v) ")"))
-                                                         (:plugin/installed-plugins @state/state))))]
-    (str "https://github.com/logseq/logseq/issues/new?"
+                                                         installed-plugins)))]
+    (str "https://github.com/logseq/db-test/issues/new?"
          "title=&"
          "template=bug_report.yaml&"
          "labels=from:in-app&"
          "platform="
          (js/encodeURIComponent platform))))
 
-(rum/defc ^:large-vars/cleanup-todo toolbar-dots-menu < rum/reactive
-  [{:keys [current-repo t]}]
-  (let [page (some-> (sidebar/get-current-page) db/get-page)
-        ;; FIXME: in publishing? :block/tags incorrectly returns integer until fully restored
-        working-page? (if config/publishing? (not (state/sub :db/restoring?)) true)
-        page-menu (if (and working-page? (ldb/page? page))
-                    (page-menu/page-menu page)
-                    (when-not config/publishing?
-                      (let [block-id-str (str (:block/uuid page))
-                            favorited? (page-handler/favorited? block-id-str)]
+(defn- stop-event!
+  [^js e]
+  (.preventDefault e)
+  (.stopPropagation e))
+
+(hsx/defc ^:large-vars/cleanup-todo toolbar-dots-menu-content
+  [{:keys [current-repo t]} page favorited? recycle-page?]
+  (let [db-restoring? (rfx/use-sub [:db/restoring?])
+        working-page? (not db-restoring?)
+        page-menu (when page
+                    (if (and working-page? (entity/page? page))
+                      (page-menu/page-menu page favorited?)
+                      (when-not config/publishing?
+                      (let [block-id-str (str (:block/uuid page))]
                         [{:title   (if favorited?
                                      (t :page/unfavorite)
                                      (t :page/add-to-favorites))
@@ -134,45 +198,50 @@
                                     (fn []
                                       (if favorited?
                                         (page-handler/<unfavorite-page! block-id-str)
-                                        (page-handler/<favorite-page! block-id-str)))}}
-                         {:title   "Publish page"
+                                     (page-handler/<favorite-page! block-id-str)))}}
+                         {:title   (t :publish/dialog-title)
                           :options {:on-click #(shui/dialog-open! (fn [] (page-menu/publish-page-dialog page))
-                                                                  {:class "w-auto max-w-md"})}}])))
+                                                                  {:class "w-auto max-w-md"})}}]))))
         page-menu-and-hr (concat page-menu [{:hr true}])
-        login? (and (state/sub :auth/id-token) (user-handler/logged-in?))
+        login? (and (rfx/use-sub [:auth/id-token]) (user-handler/logged-in?))
         items (fn []
                 (->>
                  [(when (state/enable-editing?)
-                    {:title (t :settings)
+                    {:title (t :nav/settings)
                      :options {:on-click state/open-settings!}
                      :icon (ui/icon "settings")})
 
                   (when config/lsp-enabled?
-                    {:title (t :plugins)
+                    {:title (t :nav/plugins)
                      :options {:on-click #(plugin-handler/goto-plugins-dashboard!)}
                      :icon (ui/icon "apps")})
 
-                  {:title (t :appearance)
+                  {:title (t :nav/appearance)
                    :options {:on-click #(state/pub-event! [:ui/toggle-appearance])}
                    :icon (ui/icon "color-swatch")}
 
+                  (when recycle-page?
+                    {:title (t :storage.recycle/title)
+                     :options {:on-click page-handler/open-recycle!}
+                     :icon (ui/icon "trash")})
+
                   (when current-repo
-                    {:title (t :export-graph)
+                    {:title (t :export/graph)
                      :options {:on-click #(shui/dialog-open! export/export)}
                      :icon (ui/icon "database-export")})
 
                   (when (and current-repo (state/enable-editing?))
-                    {:title (t :import)
+                    {:title (t :import/title)
                      :options {:href (rfe/href :import)}
                      :icon (ui/icon "file-upload")})
 
                   (when config/publishing?
-                    {:title (t :toggle-theme)
+                    {:title (t :ui/toggle-theme)
                      :options {:on-click #(state/toggle-theme!)}
                      :icon (ui/icon "bulb")})
 
                   (when-not (or config/publishing? login?)
-                    {:title (t :login)
+                    {:title (t :ui/login)
                      :options {:on-click #(state/pub-event! [:user/login])}
                      :icon (ui/icon "user")})
 
@@ -180,67 +249,132 @@
                   (when login?
                     {:item [:span.flex.flex-col.relative.group.pt-1.w-full
                             [:b.leading-none (user-handler/username)]
-                            [:small.opacity-70 (user-handler/email)]
-                            [:i.absolute.opacity-0.group-hover:opacity-100.text-red-rx-09
-                             {:class "right-1 top-3" :title (t :logout)}
-                             (ui/icon "logout")]]
-                     :options {:on-click #(user-handler/logout)
+                            [:small.opacity-70
+                             (email-component/email-address {:email (user-handler/email)})]
+                            (ui/tooltip
+                             (shui/button
+                              {:type "button"
+                               :variant :ghost
+                               :size :icon
+                               :class "absolute right-1 top-3 h-auto w-auto min-w-0 border-0 bg-transparent p-0 text-red-rx-09 opacity-0 group-hover:opacity-100"
+                               :aria-label (t :ui/logout)
+                               :on-pointer-down stop-event!
+                               :on-click (fn [e]
+                                           (stop-event! e)
+                                           (user-handler/logout)
+                                           (shui/popup-hide!))}
+                              (ui/icon "logout"))
+                             (t :ui/logout))]
+                     :options {:on-select (fn [^js e] (.preventDefault e))
                                :class "w-full"}})]
                  (concat page-menu-and-hr)
                  (remove nil?)))]
+    (ui/tooltip
+     (shui/button-ghost-icon
+      :dots {:class "toolbar-dots-btn"
+             :on-click (fn [^js e]
+                         (shui/popup-show! (.-currentTarget e)
+                                           (fn [{:keys [id]}]
+                                             (for [[idx {:keys [hr item title options icon]}] (map-indexed vector (items))]
+                                               (let [on-click' (:on-click options)
+                                                     href (:href options)
+                                                     key (or (:key options)
+                                                             (str (if hr "separator-" "item-") idx))]
+                                                 (if hr
+                                                   (react/cloneElement
+                                                    (shui/dropdown-menu-separator {})
+                                                    #js {:key (str key)})
+                                                   (react/cloneElement
+                                                    (shui/dropdown-menu-item
+                                                     (assoc options
+                                                            :on-click (fn [^js e]
+                                                                        (when on-click'
+                                                                          (when-not (false? (on-click' e))
+                                                                            (shui/popup-hide! id)))))
+                                                     (or item
+                                                         (if href
+                                                           [:a.flex.items-center.w-full
+                                                            {:href href :on-click #(shui/popup-hide! id)
+                                                             :style {:color "inherit"}}
+                                                            [:span.flex.items-center.gap-1.w-full
+                                                             icon [:div title]]]
+                                                           [:span.flex.items-center.gap-1.w-full
+                                                            icon [:div title]])))
+                                                    #js {:key (str key)})))))
+                                           {:align "end"
+                                            :as-dropdown? true
+                                            :focus-trigger? false
+                                            :content-props {:class "w-64"
+                                                            :align-offset -32}}))})
+     (t :header/more)
+     {:trigger-props {:as-child true}})))
 
-    (shui/button-ghost-icon :dots
-                            {:title (t :header/more)
-                             :class "toolbar-dots-btn"
-                             :on-pointer-down (fn [^js e]
-                                                (shui/popup-show! (.-target e)
-                                                                  (fn [{:keys [id]}]
-                                                                    (for [{:keys [hr item title options icon]} (items)]
-                                                                      (let [on-click' (:on-click options)
-                                                                            href (:href options)]
-                                                                        (if hr
-                                                                          (shui/dropdown-menu-separator)
-                                                                          (shui/dropdown-menu-item
-                                                                           (assoc options
-                                                                                  :on-click (fn [^js e]
-                                                                                              (when on-click'
-                                                                                                (when-not (false? (on-click' e))
-                                                                                                  (shui/popup-hide! id)))))
-                                                                           (or item
-                                                                               (if href
-                                                                                 [:a.flex.items-center.w-full
-                                                                                  {:href href :on-click #(shui/popup-hide! id)
-                                                                                   :style {:color "inherit"}}
-                                                                                  [:span.flex.items-center.gap-1.w-full
-                                                                                   icon [:div title]]]
-                                                                                 [:span.flex.items-center.gap-1.w-full
-                                                                                  icon [:div title]])))))))
-                                                                  {:align "end"
-                                                                   :as-dropdown? true
-                                                                   :content-props {:class "w-64"
-                                                                                   :align-offset -32}}))})))
+(hsx/defc toolbar-dots-menu-page
+  [opts page-uuid recycle-page?]
+  (let [page (db-hooks/use-block page-uuid)
+        favorited? (db-hooks/use-resource [:favorite-status page-uuid])]
+    (toolbar-dots-menu-content opts page favorited? recycle-page?)))
 
-(rum/defc back-and-forward
-  < {:key-fn #(identity "nav-history-buttons")}
+(hsx/defc toolbar-dots-menu-lookup
+  [opts page-lookup recycle-page?]
+  (let [page-uuid (db-hooks/use-resource [:page-identity page-lookup])]
+    (if page-uuid
+      (toolbar-dots-menu-page opts page-uuid recycle-page?)
+      (toolbar-dots-menu-content opts nil false recycle-page?))))
+
+(hsx/defc toolbar-dots-menu-ready
+  [opts]
+  (let [_route-match (rfx/use-sub [:route-match])
+        current-page (sidebar/get-current-page)
+        page-lookup (when current-page
+                      (if (util/uuid-string? current-page)
+                        (uuid current-page)
+                        current-page))
+        recycle-page-uuid
+        (db-hooks/use-resource [:page-identity common-config/recycle-page-name])
+        recycle-page? (some? recycle-page-uuid)]
+    (if page-lookup
+      (toolbar-dots-menu-lookup opts page-lookup recycle-page?)
+      (toolbar-dots-menu-content opts nil false recycle-page?))))
+
+(hsx/defc toolbar-dots-menu
+  [opts]
+  (let [db-restoring? (rfx/use-sub [:db/restoring?])]
+    (if db-restoring?
+      (toolbar-dots-menu-content opts nil false false)
+      (toolbar-dots-menu-ready opts))))
+
+(hsx/defc back-and-forward
   []
   [:div.flex.flex-row
    (ui/with-shortcut :go/backward "bottom"
-     (shui/button-ghost-icon :arrow-left
-                             {:title (t :header/go-back) :on-click #(js/window.history.back)
-                              :class "it navigation nav-left"}))
+     (shui/button-ghost-icon
+      :arrow-left {:on-click #(js/window.history.back)
+                   :class "it navigation nav-left"})
+     (t :header/go-back))
 
    (ui/with-shortcut :go/forward "bottom"
-     (shui/button-ghost-icon :arrow-right
-                             {:title (t :header/go-forward) :on-click #(js/window.history.forward)
-                              :class "it navigation nav-right"}))])
+     (shui/button-ghost-icon
+      :arrow-right {:on-click #(js/window.history.forward)
+                    :class "it navigation nav-right"})
+     (t :header/go-forward))])
 
-(rum/defc updater-tips-new-version
+(hsx/defc updater-tips-new-version
   [t]
-  (let [[downloaded, set-downloaded] (rum/use-state nil)
+  (let [[downloaded, set-downloaded] (hooks/use-state nil)
         _ (hooks/use-effect!
            (fn []
-             (when-let [channel (and (util/electron?) "auto-updater-downloaded")]
-               (let [callback (fn [_ args]
+             (when (util/electron?)
+               (-> (ipc/invoke "get-downloaded-update")
+                   (p/then
+                    (fn [args]
+                      (when args
+                        (let [args (bean/->clj args)]
+                          (set-downloaded args)
+                          (state/set-state! :electron/auto-updater-downloaded args)))))
+                   (p/catch (fn [_] nil)))
+               (let [channel "auto-updater-downloaded"
+                     callback (fn [_ args]
                                 (js/console.debug "[new-version downloaded] args:" args)
                                 (let [args (bean/->clj args)]
                                   (set-downloaded args)
@@ -252,7 +386,7 @@
 
     (when downloaded
       [:div.cp__header-tips
-       [:p (t :updater/new-version-install)
+       [:p (t :updater/update-ready-to-install)
         [:a.restart.ml-2
          {:on-click #(handler/quit-and-install-new-version!)}
          (svg/reload 16) [:strong (t :updater/quit-and-install)]]]])))
@@ -264,34 +398,43 @@
       (doseq [node nodes]
         (d/remove-class! node "recent-block")))))
 
-(rum/defc recent-slider-inner
+(hsx/defc recent-slider-inner
   []
-  (let [[recent-days set-recent-days!] (rum/use-state (state/get-highlight-recent-days))
-        [thumb-ref set-thumb-ref!] (rum/use-state nil)]
+  (let [[recent-days set-recent-days!] (hooks/use-state (state/get-highlight-recent-days))
+        [thumb-ref set-thumb-ref!] (hooks/use-state nil)]
     (hooks/use-effect!
      (fn []
        (when thumb-ref
          (.focus ^js thumb-ref)))
      [thumb-ref])
-    (hooks/use-effect!
-     (fn []
-       (let [all-nodes (d/by-class "ls-block")
-             recent-node (fn [node]
-                           (let [id (some-> (d/attr node "blockid") uuid)
-                                 block (db/entity [:block/uuid id])]
-                             (when block
-                               (t/after?
-                                (tc/from-long (:block/updated-at block))
-                                (t/ago (t/days recent-days))))))
-             recent-nodes (filter recent-node all-nodes)
-             old-nodes (remove recent-node all-nodes)]
-         (when (seq recent-nodes)
-           (doseq [node recent-nodes]
-             (d/add-class! node "recent-block")))
-         (when (seq old-nodes)
-           (doseq [node old-nodes]
-             (d/remove-class! node "recent-block")))))
-     [recent-days])
+            (hooks/use-effect!
+             (fn []
+               (let [all-nodes (d/by-class "ls-block")
+                     node-ids (->> all-nodes
+                                   (keep #(some-> (d/attr % "blockid") uuid))
+                                   vec)]
+                 (p/let [results (db-async/<get-blocks (state/get-current-repo) node-ids {:children? false})
+                         id->block (into {} (keep (fn [{:keys [block]}]
+                                                    (when-let [id (:block/uuid block)]
+                                                      [id block]))
+                                                  results))
+                         recent-node (fn [node]
+                                       (let [id (some-> (d/attr node "blockid") uuid)
+                                             block (get id->block id)]
+                                         (when block
+                                           (t/after?
+                                            (tc/from-long (:block/updated-at block))
+                                            (t/ago (t/days recent-days))))))
+                         recent-nodes (filter recent-node all-nodes)
+                         old-nodes (remove recent-node all-nodes)]
+                   (when (seq recent-nodes)
+                     (doseq [node recent-nodes]
+                       (d/add-class! node "recent-block")))
+                   (when (seq old-nodes)
+                     (doseq [node old-nodes]
+                       (d/remove-class! node "recent-block")))))
+               nil)
+             [recent-days])
     [:div.recent-slider.flex.flex-row.gap-1.items-center
      {:class "w-[32%]"}
      (shui/slider
@@ -313,72 +456,85 @@
            :class "block h-4 w-4 rounded-full border-2 border-primary bg-background ring-offset-background transition-colors focus-visible:outline-none"}))
         (shui/tooltip-content
          {:onPointerDownOutside (fn [e] (.preventDefault e))}
-         (str "Highlight recent blocks"
-              (when (not= recent-days 0)
-                (str ": " recent-days " days ago")))))))
+         (if (zero? recent-days)
+           (t :header/highlight-recent-blocks)
+           (t :header/highlight-recent-blocks-days-ago recent-days))))))
      (shui/button
       {:variant :ghost
        :size :sm
-       :title "Quit highlight recent blocks"
+       :title (t :header/quit-highlight-recent-blocks)
        :class "opacity-50 hover:opacity-100"
        :on-click (fn [] (state/toggle-highlight-recent-blocks!))}
       (ui/icon "x" {:size 16}))]))
 
-(rum/defc recent-slider < rum/reactive
-  {:will-update (fn [state]
-                  (when-not @(:ui/toggle-highlight-recent-blocks? @state/state)
-                    (clear-recent-highlight!))
-                  state)}
+(hsx/defc recent-slider
   []
-  (when (state/sub :ui/toggle-highlight-recent-blocks?)
-    (recent-slider-inner)))
-
-(rum/defc block-breadcrumb
-  [page-name]
-  (when-let [page (when (and page-name (common-util/uuid-string? page-name))
-                    (db/entity [:block/uuid (uuid page-name)]))]
-    ;; FIXME: in publishing? :block/tags incorrectly returns integer until fully restored
-    (when (and (if config/publishing? (not (state/sub :db/restoring?)) true)
-               (ldb/page? page) (:block/parent page))
-      [:div.ls-block-breadcrumb
-       [:div.text-sm
-        (component-block/breadcrumb {}
-                                    (state/get-current-repo)
-                                    (:block/uuid page)
-                                    {:header? true})]])))
-
-(rum/defc semantic-search-progressing
-  [repo]
-  (let [[vec-search-state set-vec-search-state] (hooks/use-state nil)
-        {:keys [indexing?]} (get-in vec-search-state [:repo->index-info repo])]
+  (let [highlight? (rfx/use-sub [:ui/toggle-highlight-recent-blocks?])]
     (hooks/use-effect!
      (fn []
-       (c.m/run-task
-         ::update-vec-search-state
-         (m/reduce
-          (fn [_ v]
-            (set-vec-search-state v))
-          (m/ap
-            (m/?> vector-search-flows/infer-worker-ready-flow)
-            (c.m/<? (state/<invoke-db-worker :thread-api/vec-search-update-index-info repo))
-            (m/?> vector-search-flows/vector-search-state-flow)))
-         :succ (constantly nil)))
-     [])
-    (when indexing?
-      (shui/button
-       {:class   "opacity-50"
-        :variant :ghost
-        :size    :sm}
-       "Embedding..."))))
+       (when-not highlight?
+         (clear-recent-highlight!)))
+     [highlight?])
+    (when highlight?
+      (recent-slider-inner))))
 
-(rum/defc ^:large-vars/cleanup-todo header-aux < rum/reactive
+(hsx/defc ready-block-breadcrumb
+  [page-uuid]
+  (let [page (db-hooks/use-block page-uuid)
+        breadcrumb-data (db-hooks/use-resource [:block-breadcrumb page-uuid 16])
+        page-with-breadcrumb (when (and page breadcrumb-data)
+                               (assoc page
+                                      :block.temp/breadcrumb
+                                      (breadcrumb-model/resource-ancestors breadcrumb-data)
+                                      :block.temp/breadcrumb-ref-titles
+                                      (:ref-titles breadcrumb-data)))]
+    (when (and page-with-breadcrumb
+               (entity/page? page-with-breadcrumb)
+               (:block/parent page-with-breadcrumb))
+      [:div.ls-block-breadcrumb
+       [:div.text-sm
+        (block-breadcrumb/breadcrumb {}
+                                    (state/get-current-repo)
+                                    (:block/uuid page-with-breadcrumb)
+                                    {:header? true
+                                     :block page-with-breadcrumb})]])))
+
+(hsx/defc block-breadcrumb
+  [page-name]
+  (let [db-restoring? (rfx/use-sub [:db/restoring?])]
+    (when (and (false? db-restoring?)
+               page-name
+               (common-util/uuid-string? page-name))
+      (ready-block-breadcrumb (uuid page-name)))))
+
+(hsx/defc search-index-progress
+  []
+  (let [current-repo (state/get-current-repo)
+        {:keys [visible? running? repo progress]} (or (rfx/use-sub [:search/index-build]) {})
+        progress' (-> (or progress 0)
+                      (max 0)
+                      (min 100))]
+    (when (and (or visible? running?) (= repo current-repo))
+      [:div.search-index-progress
+       (ui/loading "")
+       [:span.search-index-progress__text (t :search/index-progress progress')]
+       [:div.search-index-progress__bar
+        [:div.search-index-progress__bar-fill {:style {:width (str progress' "%")}}]]])))
+
+(hsx/defc ^:large-vars/cleanup-todo header-aux
   [{:keys [current-repo default-home new-block-mode]}]
   (let [electron-mac? (and util/mac? (util/electron?))
+        rtc-graphs (rfx/use-sub [:rtc/graphs])
+        rtc-state (rfx/use-sub [:rtc/state])
+        db-rtc-uuid (use-db-rtc-uuid current-repo)
+        default-home-page (get-in (state/config-for-repo (rfx/use-sub [:config])
+                                                         (state/get-current-repo))
+                                  [:default-home :page] "")
         left-menu (left-menu-button {:on-click (fn []
                                                  (state/set-left-sidebar-open!
-                                                  (not (:ui/left-sidebar-open? @state/state))))})
+                                                  (not (state/get-state :ui/left-sidebar-open?))))})
         custom-home-page? (and (state/custom-home-page?)
-                               (= (state/sub-default-home-page) (state/get-current-page)))]
+                               (= default-home-page (state/get-current-page)))]
     [:div.cp__header.drag-region#head
      {:class           (util/classnames [{:electron-mac   electron-mac?
                                           :native-ios     (mobile-util/native-ios?)
@@ -394,46 +550,53 @@
                              (util/scroll-to-top true))))
       :style           {:fontSize 50}}
      [:div.l.flex.items-center.drag-region
-      [left-menu
-       (if (mobile-util/native-platform?)
-         ;; back button for mobile
-         (when-not (or (state/home?) custom-home-page?)
-           (ui/with-shortcut :go/backward "bottom"
-             [:button.it.navigation.nav-left.button.icon.opacity-70
-              {:title (t :header/go-back) :on-click #(js/window.history.back)}
-              (ui/icon "chevron-left" {:size 26})]))
-                 ;; search button for non-mobile
-         (when current-repo
-           (ui/with-shortcut :go/search "right"
-             [:button.button.icon#search-button
-              {:data-keep-selection true
-               :title (t :header/search)
-               :on-click #(do (when (or (mobile-util/native-android?)
-                                        (mobile-util/native-iphone?))
-                                (state/set-left-sidebar-open! false))
-                              (state/pub-event! [:go/search]))}
-              (ui/icon "search" {:size ui/icon-size})])))]]
+      left-menu
+      (if (mobile-util/native-platform?)
+        ;; back button for mobile
+        (when-not (or (state/home?) custom-home-page?)
+          (ui/with-shortcut :go/backward "bottom"
+            [:button.it.navigation.nav-left.button.icon.opacity-70
+             {:on-click #(js/window.history.back)}
+             (ui/icon "chevron-left" {:size 26})]
+            (t :header/go-back)))
+        ;; search button for non-mobile
+        (when current-repo
+          (ui/with-shortcut :go/search "right"
+            (shui/button-ghost-icon
+             :search {:id "search-button"
+                      :data-keep-selection true
+                      :on-click #(do (when (or (mobile-util/native-android?)
+                                               (mobile-util/native-iphone?))
+                                       (state/set-left-sidebar-open! false))
+                                     (state/pub-event! [:go/search]))})
+            (t :nav/search)
+            {:trigger-props {:id "search-button"}})))]
 
      [:div.r.flex.drag-region.justify-between.items-center.gap-2.overflow-x-hidden.w-full
       [:div.flex.flex-1
        (block-breadcrumb (state/get-current-page))]
       [:div.flex.items-center
-       (when (and current-repo
-                  (ldb/get-graph-rtc-uuid (db/get-db))
-                  (user-handler/logged-in?)
-                  (user-handler/rtc-group?))
+       (when (rtc-indicator-visible?
+              {:current-repo current-repo
+               :rtc-graphs rtc-graphs
+               :db-rtc-uuid db-rtc-uuid
+               :rtc-state rtc-state
+               :logged-in? (user-handler/logged-in?)
+               :rtc-group? (user-handler/rtc-group?)})
          [:<>
           (recent-slider)
-          (rum/with-key (rtc-collaborators)
-            (str "collab-" current-repo))
+          ^{:key (str "collab-" current-repo)}
+          [rtc-collaborators]
           (rtc-indicator/indicator)])
 
        (when (user-handler/logged-in?)
          (rtc-indicator/downloading-detail))
        (when (user-handler/logged-in?)
          (rtc-indicator/uploading-detail))
+       (search-index-progress)
 
-       (semantic-search-progressing current-repo)
+       (when-let [graph (current-local-uploadable-graph db-rtc-uuid)]
+         (local-graph-sync-button graph))
 
        (when (and (not= (state/get-current-route) :home)
                   (not custom-home-page?))
@@ -445,7 +608,7 @@
           (plugins/updates-notifications)])
 
        (when (state/feature-http-server-enabled?)
-         (server/server-indicator (state/sub :electron/server)))
+         (server/server-indicator (rfx/use-sub [:electron/server])))
 
        (when (util/electron?)
          (back-and-forward))
@@ -455,7 +618,7 @@
 
        (when config/publishing?
          [:a.text-sm.font-medium.button {:href (rfe/href :graph)}
-          (t :graph)])
+          (t :nav/graph)])
 
        (toolbar-dots-menu {:t            t
                            :current-repo current-repo
@@ -465,14 +628,8 @@
 
        (updater-tips-new-version t)]]]))
 
-(def ^:private header-related-flow
-  (m/latest
-   (fn [state rtc-running?]
-     {:user-groups (get-in state [:user/info :UserGroups])
-      :rtc-running? rtc-running?})
-   (m/watch state/state) rtc-flows/rtc-running-flow))
-
-(rum/defc header
+(hsx/defc header
   [opts]
-  (let [_m (hooks/use-flow-state header-related-flow)]
+  (let [_user-groups (rfx/use-sub [:user/info :UserGroups])
+        _rtc-running? (rfx/use-sub [:rtc/state :rtc-lock])]
     (header-aux opts)))

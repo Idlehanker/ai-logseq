@@ -6,8 +6,6 @@
             [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
             [logseq.common.util.date-time :as date-time-util]
-            [logseq.db.common.entity-plus :as entity-plus]
-            [logseq.db.common.entity-util :as common-entity-util]
             [logseq.db.common.order :as db-order]
             [logseq.db.frontend.class :as db-class]
             [logseq.db.frontend.db :as db-db]
@@ -17,10 +15,22 @@
 ;; FIXME: For DB graph built-in pages, look up by name -> uuid like
 ;; get-built-in-page instead of this approach which is more error prone
 (defn get-first-page-by-name
-  "Return the oldest page's db id for :block/name"
+  "Resolve a stored page name or an exact current/default-format journal title."
   [db page-name]
   (when (and db (string? page-name))
-    (first (sort (map :e (entity-util/get-pages-by-name db page-name))))))
+    (let [stored-id (first (sort (map :e (entity-util/get-pages-by-name db page-name))))]
+      (or (when (and stored-id (not (entity-util/journal? (d/entity db stored-id))))
+            stored-id)
+        (when-let [formatter (:logseq.property.journal/title-format (d/entity db :logseq.class/Journal))]
+          (some (fn [format]
+                  (let [journal-day (date-time-util/journal-title->int page-name [format])]
+                    (when (and journal-day
+                               (= (common-util/page-name-sanity-lc page-name)
+                                  (common-util/page-name-sanity-lc
+                                   (date-time-util/int->journal-title journal-day format))))
+                      (:e (first (d/datoms db :avet :block/journal-day journal-day))))))
+                (distinct [formatter date-time-util/default-journal-title-formatter])))
+          stored-id))))
 
 (defn get-first-page-by-title
   "Return the oldest page's db id for :block/title"
@@ -29,7 +39,7 @@
   (->> (d/datoms db :avet :block/title page-name)
        (filter (fn [d]
                  (let [e (d/entity db (:e d))]
-                   (common-entity-util/page? e))))
+                   (entity-util/page? e))))
        (map :e)
        sort
        first))
@@ -46,6 +56,67 @@
     eid
     (:alias rules/rules))
    distinct))
+
+(defn- datom-v
+  [db eid attr]
+  (some-> (first (d/datoms db :eavt eid attr)) :v))
+
+(defn- datom-vs
+  [db eid attr]
+  (map :v (d/datoms db :eavt eid attr)))
+
+(defn- get-block-alias-ids
+  [db eid]
+  (distinct
+   (concat
+    (datom-vs db eid :block/alias)
+    (map :e (d/datoms db :avet :block/alias eid)))))
+
+(defn- hidden-eid-pred
+  [db]
+  (let [*cache (volatile! {})]
+    (letfn [(hidden? [eid seen]
+              (cond
+                (nil? eid)
+                false
+
+                (contains? @*cache eid)
+                (get @*cache eid)
+
+                (contains? seen eid)
+                false
+
+                :else
+                (let [result (boolean
+                              (or (datom-v db eid :logseq.property/hide?)
+                                  (datom-v db eid :logseq.property/deleted-at)
+                                  (hidden? (datom-v db eid :block/parent) (conj seen eid))))]
+                  (vswap! *cache assoc eid result)
+                  result)))]
+      (fn [eid]
+        (hidden? eid #{})))))
+
+(defn- hidden-ref-id-pred
+  ([db id]
+   (hidden-ref-id-pred db id (hidden-eid-pred db)))
+  ([db id hidden-eid?]
+   (let [entity (d/entity db id)
+         entity-ident (:db/ident entity)
+         page-ids (set (cons id (get-block-alias-ids db id)))
+         class-ids (when (entity-util/class? entity)
+                     (let [children (db-class/get-structured-children db id)]
+                       (set (conj children id))))]
+     (fn [ref-eid]
+       (or
+        (contains? page-ids ref-eid)
+        (contains? page-ids (datom-v db ref-eid :block/page))
+        (= id (datom-v db ref-eid :logseq.property/view-for))
+        (hidden-eid? (datom-v db ref-eid :block/page))
+        (hidden-eid? ref-eid)
+        (and class-ids
+             (some class-ids (datom-vs db ref-eid :block/tags)))
+        (and entity-ident
+             (seq (d/datoms db :eavt ref-eid entity-ident))))))))
 
 (comment
   (defn- get-built-in-files
@@ -98,7 +169,7 @@
                           (let [e (d/entity db eid)]
                             (when (or include-collapsed-children?
                                       (not (:block/collapsed? e))
-                                      (common-entity-util/page? e))
+                                      (entity-util/page? e))
                               (:block/_parent e)))) eids-to-expand)
                 ids-to-add (keep :db/id children)]
             (vswap! seen (partial apply conj) ids-to-add)
@@ -162,40 +233,65 @@
         (with-raw-title entity)
         (assoc :db/id (:db/id entity)))))
 
-(defn hidden-ref?
-  "Whether ref-block (for block with the `id`) should be hidden."
-  [db ref-block id]
-  (let [db-based? (entity-plus/db-based-graph? db)]
-    (if db-based?
-      (let [entity (d/entity db id)]
-        (or
-         (= (:db/id ref-block) id)
-         (= id (:db/id (:block/page ref-block)))
-         (= id (:db/id (:logseq.property/view-for ref-block)))
-         (entity-util/hidden? (:block/page ref-block))
-         (entity-util/hidden? ref-block)
-         (and (entity-util/class? entity)
-              (let [children (db-class/get-structured-children db id)
-                    class-ids (set (conj children id))]
-                (some class-ids (map :db/id (:block/tags ref-block)))))
-         (some? (get ref-block (:db/ident entity)))))
+(defn hidden-ref-pred
+  "Build a predicate that determines if a ref block should be hidden for `id`.
+   Reuses cached class/tag context so callers can check many refs efficiently."
+  [db id]
+  (let [entity (d/entity db id)
+        entity-ident (:db/ident entity)
+        page-ids (set (cons id (get-block-alias db id)))
+        class-ids (when (entity-util/class? entity)
+                    (let [children (db-class/get-structured-children db id)]
+                      (set (conj children id))))]
+    (fn [ref-block]
       (or
-       (= (:db/id ref-block) id)
-       (= id (:db/id (:block/page ref-block)))))))
+       (contains? page-ids (:db/id ref-block))
+       (contains? page-ids (:db/id (:block/page ref-block)))
+       (= id (:db/id (:logseq.property/view-for ref-block)))
+       (entity-util/hidden? (:block/page ref-block))
+       (entity-util/hidden? ref-block)
+       (and class-ids
+            (some class-ids (map :db/id (:block/tags ref-block))))
+       (and entity-ident
+            (some? (get ref-block entity-ident)))))))
 
 (defn get-block-refs
   [db id]
   (let [with-alias (->> (get-block-alias db id)
                         (cons id)
-                        distinct)]
+                        distinct)
+        hidden-ref?* (hidden-ref-pred db id)]
     (some->> with-alias
              (map #(d/entity db %))
              (mapcat :block/_refs)
-             (remove (fn [ref-block] (hidden-ref? db ref-block id))))))
+             (remove hidden-ref?*))))
 
 (defn get-block-refs-count
-  [db id]
-  (count (get-block-refs db id)))
+  "Exact inbound refs count. With `limit`, returns nil once the count would
+   exceed it, so callers can defer heavy pages to an on-demand count instead
+   of scanning the block's whole inbound ref set during rendering."
+  ([db id]
+   (get-block-refs-count db id nil))
+  ([db id limit]
+   (let [with-alias (->> (get-block-alias-ids db id)
+                         (cons id)
+                         distinct)
+         hidden-ref?* (hidden-ref-id-pred db id)]
+     (reduce
+      (fn [total alias-id]
+        (let [n (reduce (fn [n datom]
+                          (if (and limit (> n limit))
+                            (reduced n)
+                            (if (hidden-ref?* (:e datom))
+                              n
+                              (inc n))))
+                        total
+                        (d/datoms db :avet :block/refs alias-id))]
+          (if (and limit (> n limit))
+            (reduced nil)
+            n)))
+      0
+      with-alias))))
 
 (defn ^:large-vars/cleanup-todo get-block-and-children
   [db id-or-page-name {:keys [children? properties include-collapsed-children?]
@@ -248,23 +344,28 @@
                                                       (and children? (empty? properties))
                                                       :children
                                                       :else
-                                                      :self)))]
+                                                      :self)
+                            :block.temp/has-children? (some? (first (d/datoms db :avet :block/parent (:db/id block))))))]
         (cond->
          {:block block'}
           children?
           (assoc :children children))))))
 
 (defn get-latest-journals
+  "Returns journal entities ordered by journal-day descending, lazily.
+   Callers can `(take n)` to bound the work to the requested page size."
   [db]
   (let [today (date-time-util/date->int (js/Date.))]
-    (->> (d/datoms db :avet :block/journal-day)
-         vec
-         rseq
+    (->> (d/rseek-datoms db :avet :block/journal-day today)
+         (take-while #(= :block/journal-day (:a %)))
          (keep (fn [d]
                  (when (<= (:v d) today)
                    (let [e (d/entity db (:e d))]
-                     (when (and (common-entity-util/journal? e) (:db/id e))
-                       e))))))))
+                     (when (and (entity-util/journal? e)
+                                (:db/id e)
+                                (not (entity-util/recycled? e)))
+                       e)))))
+         (common-util/distinct-by :db/id))))
 
 (defn- get-structured-datoms
   [db]
@@ -275,12 +376,12 @@
           (d/datoms db :avet :block/closed-value-property))
          (mapcat (fn [d]
                    (let [block-datoms (d/datoms db :eavt (:e d))
-                         properties-of-property-datoms
+                         property-description-datoms
                          (when (= (:v d) class-property-id)
-                           (when-let [desc (:logseq.property/default-value (d/entity db (:e d)))]
+                           (when-let [desc (:logseq.property/description (d/entity db (:e d)))]
                              (d/datoms db :eavt (:db/id desc))))]
-                     (if (seq properties-of-property-datoms)
-                       (concat block-datoms properties-of-property-datoms)
+                     (if (seq property-description-datoms)
+                       (concat block-datoms property-description-datoms)
                        block-datoms)))))))
 
 (defn- get-favorites
@@ -311,7 +412,7 @@
                                (string/blank? title)))
                  (let [e (d/entity db (:e datom))]
                    (when (and
-                          (common-entity-util/page? e)
+                          (entity-util/page? e)
                           (not (entity-util/hidden? e)))
                      e))))))
      (take 15))))
@@ -319,18 +420,21 @@
 (defn- get-all-user-datoms
   [db]
   (when (d/entity db :logseq.property.user/email)
-    (mapcat
-     (fn [d]
-       (d/datoms db :eavt (:e d)))
-     (d/datoms db :avet :logseq.property.user/email))))
+    (->> (d/datoms db :avet :logseq.property.user/email)
+         (mapcat
+          (fn [d] (d/datoms db :eavt (:e d)))))))
+
+(defn- get-list-style-values
+  [db]
+  (->> (d/datoms db :avet :logseq.property/order-list-type)
+       (map :v)
+       (distinct)
+       (mapcat (fn [v] (d/datoms db :eavt v)))))
 
 (defn get-initial-data
-  "Returns current database schema and initial data.
-   NOTE: This fn is called by DB and file graphs"
+  "Returns current database schema and initial data"
   [db]
-  (let [db-graph? (entity-plus/db-based-graph? db)
-        _ (when db-graph?
-            (reset! db-order/*max-key (db-order/get-max-order db)))
+  (let [_ (reset! db-order/*max-key (db-order/get-max-order db))
         schema (:schema db)
         idents (mapcat (fn [id]
                          (when-let [e (d/entity db id)]
@@ -338,30 +442,29 @@
                        [:logseq.kv/db-type
                         :logseq.kv/schema-version
                         :logseq.kv/graph-uuid
+                        :logseq.kv/local-graph-uuid
                         :logseq.kv/graph-rtc-e2ee?
+                        :logseq.kv/graph-remote?
                         :logseq.kv/latest-code-lang
                         :logseq.kv/graph-backup-folder
-                        :logseq.kv/graph-text-embedding-model-name
                         :logseq.property/empty-placeholder])
-        favorites (when db-graph? (get-favorites db))
+        favorites (get-favorites db)
         recent-updated-pages (let [pages (get-recent-updated-pages db)]
                                (mapcat (fn [p] (d/datoms db :eavt (:db/id p))) pages))
         all-files (get-all-files db)
-        structured-datoms (when db-graph?
-                            (get-structured-datoms db))
+        structured-datoms (get-structured-datoms db)
         user-datoms (get-all-user-datoms db)
-        pages-datoms (if db-graph?
-                       (let [contents-id (get-first-page-by-title db "Contents")
-                             capture-page-id (:db/id (db-db/get-built-in-page db common-config/quick-add-page-name))
-                             views-id (get-first-page-by-title db common-config/views-page-name)]
-                         (mapcat #(d/datoms db :eavt %)
-                                 (remove nil? [contents-id capture-page-id views-id])))
-                       ;; load all pages for file graphs
-                       (->> (d/datoms db :avet :block/name)
-                            (mapcat (fn [d] (d/datoms db :eavt (:e d))))))
+        list-style-datoms (get-list-style-values db)
+        pages-datoms (let [contents-id (get-first-page-by-title db "Contents")
+                           capture-page-id (:db/id (db-db/get-built-in-page db common-config/quick-add-page-name))
+                           views-id (get-first-page-by-title db common-config/views-page-name)
+                           recycle-id (get-first-page-by-title db "Recycle")]
+                       (mapcat #(d/datoms db :eavt %)
+                               (remove nil? [contents-id capture-page-id views-id recycle-id])))
         data (->> (concat idents
                           structured-datoms
                           user-datoms
+                          list-style-datoms
                           favorites
                           recent-updated-pages
                           all-files

@@ -1,5 +1,3 @@
-import { LSPluginUser } from '../LSPlugin.user'
-
 export interface IAsyncStorage {
   getItem(key: string): Promise<string | undefined>
 
@@ -14,6 +12,15 @@ export interface IAsyncStorage {
   clear(): Promise<void>
 }
 
+type LSPluginFileStorageContext = {
+  baseInfo: {
+    id: string
+  }
+  caller: {
+    callAsync(type: any, payload?: any): Promise<any>
+  }
+}
+
 /**
  * A storage based on local files under specific context
  */
@@ -23,7 +30,7 @@ class LSPluginFileStorage implements IAsyncStorage {
    * @param opts
    */
   constructor(
-    private ctx: LSPluginUser,
+    private ctx: LSPluginFileStorageContext,
     private opts?: {
       assets: boolean
     }
@@ -61,7 +68,7 @@ class LSPluginFileStorage implements IAsyncStorage {
    * @param key
    */
   removeItem(key: string): Promise<void> {
-    return this.ctx.caller.call(`api:call`, {
+    return this.ctx.caller.callAsync(`api:call`, {
       method: 'unlink-plugin-storage-file',
       args: [this.ctxId, key, this.opts?.assets],
     })
@@ -81,7 +88,7 @@ class LSPluginFileStorage implements IAsyncStorage {
    * Clears the storage
    */
   clear(): Promise<void> {
-    return this.ctx.caller.call(`api:call`, {
+    return this.ctx.caller.callAsync(`api:call`, {
       method: 'clear-plugin-storage-files',
       args: [this.ctxId, this.opts?.assets],
     })

@@ -1,57 +1,54 @@
 (ns ^:no-doc frontend.handler.editor.lifecycle
   (:require [dommy.core :as dom]
-            [frontend.db :as db]
-            [frontend.handler.editor :as editor-handler]
+            [frontend.db.async :as db-async]
+            [frontend.handler.editor.format :as editor-format]
             [frontend.state :as state]
-            [frontend.undo-redo :as undo-redo]
             [frontend.util :as util]
-            [goog.dom :as gdom]))
+            [goog.dom :as gdom]
+            [logseq.shui.hooks :as hooks]
+            [promesa.core :as p]))
+
+(defn- <record-editor-info!
+  [repo edit-block-db-id editor-info]
+  (p/let [page-info (db-async/<get-block-page-info repo edit-block-db-id)
+          page-id (:block/uuid page-info)]
+    (when page-id
+      (state/<invoke-db-worker :thread-api/undo-redo-record-editor-info
+                               repo
+                               editor-info))))
 
 (defn did-mount!
-  [state]
-  (let [[_ id] (:rum/args state)
-        content (state/get-edit-content)
+  [id config]
+  (let [content (state/get-edit-content)
         input (state/get-input)
         node (util/rec-get-node input "ls-block")
         container-id (when node
                        (when-let [container-id-str (dom/attr node "containerid")]
                          (util/safe-parse-int container-id-str)))]
-    (.focus input)
+    (when input
+      (when-not (:skip-focus? config)
+        (.focus input)))
     (when container-id
       (state/set-state! :editor/container-id container-id))
 
     (when content
-      (editor-handler/restore-cursor-pos! id content))
+      (editor-format/restore-cursor-pos! id content))
 
     (when-let [element (gdom/getElement id)]
       ;; TODO: check whether editor is visible, do less work
       (js/setTimeout #(util/scroll-editor-cursor element) 50))
 
     ;; skip recording editor info when undo or redo is still running
-    (when-not (contains? #{:undo :redo} @(:editor/op @state/state))
-      (let [page-id (:block/uuid (:block/page (db/entity (:db/id (state/get-edit-block)))))
-            repo (state/get-current-repo)]
-        (when page-id
-          (undo-redo/record-editor-info! repo (state/get-editor-info)))))
-    (state/set-state! :editor/op nil))
-  state)
+    (when-not (or (:skip-focus? config)
+                  (contains? #{:undo :redo} (state/get-state :editor/op)))
+      (when-let [edit-block-db-id (:db/id (state/get-edit-block))]
+        (let [repo (state/get-current-repo)
+              editor-info (state/get-editor-info)]
+          (<record-editor-info! repo edit-block-db-id editor-info))))
+    (state/set-state! :editor/op nil)))
 
-;; (defn will-remount!
-;;   [_old-state state]
-;;   (let [new-block (:block (first (:rum/args state)))
-;;         edit-block (state/get-edit-content)
-;;         repo (state/get-current-repo)]
-;;     (when (and edit-block
-;;            (= (:block/uuid new-block)
-;;               (:block/uuid edit-block))
-;;            (not= (some-> edit-block string/trim)
-;;                  (some-> (:block/title new-block) string/trim)))
-;;       (when-let [input (state/get-input)]
-;;         (util/set-change-value input
-;;                                (block-handler/sanity-block-content repo (get new-block :block/format :markdown) (:block/title new-block))))))
-;;   state)
-
-(def lifecycle
-  {:did-mount did-mount!
-   ;; :will-remount will-remount!
-   })
+(defn use-did-mount!
+  [id config]
+  (hooks/use-layout-effect!
+   #(did-mount! id config)
+   []))

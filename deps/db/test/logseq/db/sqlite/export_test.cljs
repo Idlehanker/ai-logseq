@@ -9,10 +9,20 @@
             [logseq.common.util.page-ref :as page-ref]
             [logseq.common.uuid :as common-uuid]
             [logseq.db :as ldb]
+            [logseq.db.frontend.schema :as db-schema]
             [logseq.db.frontend.validate :as db-validate]
+            [logseq.db.sqlite.create-graph :as sqlite-create-graph]
             [logseq.db.sqlite.export :as sqlite-export]
             [logseq.db.test.helper :as db-test]
             [medley.core :as medley]))
+
+;; When LOGSEQ_EXPORT_HUMAN=1 is set, all generic :graph export tests run against the
+;; human-readable :graph-human export-type instead. Datom-specific tests still
+;; reference :graph directly since :graph-human does not produce a datom format.
+(def ^:private graph-export-type
+  (if (= "1" (some-> js/process .-env .-LOGSEQ_EXPORT_HUMAN))
+    :graph-human
+    :graph))
 
 ;; Test helpers
 ;; ============
@@ -22,6 +32,12 @@
   (let [validation (db-validate/validate-local-db! db)]
     (when (seq (:errors validation)) (cljs.pprint/pprint {:validate (:errors validation)}))
     (is (empty? (map :entity (:errors validation))) "Imported graph has no validation errors")))
+
+(defn- has-datom? [datoms e a v]
+  (some #(= [e a v] %) datoms))
+
+(defn- has-datom-attr? [datoms a]
+  (some #(= a (second %)) datoms))
 
 (defn- export-block-and-import-to-another-block
   "Exports given block from one graph/conn, imports it to a 2nd block and then
@@ -61,7 +77,8 @@
         imported-page (export-page-and-import-to-another-graph conn conn2 page-title)
         updated-page (db-test/find-page-by-title @conn2 page-title)
         expected-page-and-blocks
-        (update-in (:pages-and-blocks original-data) [0 :blocks] transform-expected-blocks)
+        (-> (:pages-and-blocks original-data)
+            (update-in [0 :blocks] transform-expected-blocks))
         filter-imported-page (if build-journal
                                #(= build-journal (get-in % [:page :build/journal]))
                                #(= (get-in % [:page :block/title]) page-title))]
@@ -78,20 +95,20 @@
           "Existing page didn't get updated"))))
 
 (defn- export-graph-and-import-to-another-graph
-  "Exports graph and imports it to a 2nd graph, validates it and then exports the 2nd graph"
+  "Exports graph and imports it to a 2nd graph, validates it and then exports the 2nd graph.
+   This is similar to create-conn-with-import-map but works with existing conn"
   [export-conn import-conn export-options]
   (let [{:keys [init-tx block-props-tx misc-tx] :as _txs}
-        (-> (sqlite-export/build-export @export-conn {:export-type :graph :graph-options export-options})
+        (-> (sqlite-export/build-export @export-conn {:export-type graph-export-type :graph-options export-options})
             (sqlite-export/build-import @import-conn {}))
         ;; _ (cljs.pprint/pprint _txs)
         _ (d/transact! import-conn (concat init-tx block-props-tx misc-tx))
         _ (validate-db @import-conn)
-        imported-graph (sqlite-export/build-export @import-conn {:export-type :graph :graph-options export-options})]
+        imported-graph (sqlite-export/build-export @import-conn {:export-type graph-export-type :graph-options export-options})]
     imported-graph))
 
 (defn- expand-properties
-  "Add default values to properties of an input export map to test against a
-  db-based export map"
+  "Modify given properties so that they match properties exported from the imported graph"
   [properties]
   (->> properties
        (map (fn [[k m]]
@@ -99,20 +116,23 @@
                (cond->
                 (merge {:db/cardinality :db.cardinality/one}
                        m)
+                 (:build/property-classes m)
+                 (update :build/property-classes set)
                  (not (:block/title m))
                  (assoc :block/title (name k)))]))
        (into {})))
 
 (defn- expand-classes
-  "Add default values to classes of an input export map to test against a
-  db-based export map"
+  "Modify given classes so that they match classes exported from the imported graph"
   [classes]
   (->> classes
        (map (fn [[k m]]
               [k
                (cond-> m
                  (not (:block/title m))
-                 (assoc :block/title (name k)))]))
+                 (assoc :block/title (name k))
+                 (:build/class-extends m)
+                 (update :build/class-extends set))]))
        (into {})))
 
 (def sort-pages-and-blocks sqlite-export/sort-pages-and-blocks)
@@ -158,7 +178,7 @@
          [{:page {:block/title "page1"}
            :blocks [{:block/title "export"
                      :build/properties {:user.property/default-many #{"foo" "bar" "baz"}}
-                     :build/tags [:user.class/MyClass]}
+                     :build/tags #{:user.class/MyClass}}
                     {:block/title "import"}]}]}
         conn (db-test/create-conn-with-blocks original-data)
         imported-block (export-block-and-import-to-another-block conn conn "export" "import")]
@@ -183,7 +203,7 @@
          [{:page {:block/title "page1"}
            :blocks [{:block/title "export"
                      :build/properties {:user.property/num-many #{3 6 9}}
-                     :build/tags [:user.class/MyClass]}]}]}
+                     :build/tags #{:user.class/MyClass}}]}]}
         conn (db-test/create-conn-with-blocks original-data)
         conn2 (db-test/create-conn-with-blocks
                {:pages-and-blocks [{:page {:block/title "page2"}
@@ -248,10 +268,10 @@
                                         {:block/title "b1ab"}]}
                                       {:block/title "b1b"}]}
                     {:block/title "b2"
-                     :build/tags [:user.class/MyClass]}
+                     :build/tags #{:user.class/MyClass}}
                     {:block/title "some task"
                      :build/properties {:logseq.property/status :logseq.property/status.doing}
-                     :build/tags [:logseq.class/Task]}]}]}
+                     :build/tags #{:logseq.class/Task}}]}]}
         conn (db-test/create-conn-with-blocks original-data)
         conn2 (db-test/create-conn)
         imported-page (export-page-and-import-to-another-graph conn conn2 "page1")]
@@ -284,6 +304,8 @@
                        :build/keep-uuid? true
                        :build/property-classes [:user.class/NodeClass]}
                       :user.property/p2
+                      {:logseq.property/type :default}
+                      :user.property/p3
                       {:logseq.property/type :default}}
          :extract-content-refs? false
          :pages-and-blocks
@@ -303,6 +325,7 @@
                     {:block/title "block with a pvalue that has a :block/uuid"
                      :build/properties {:user.property/p2 {:build/property-value :block
                                                            :block/title "property value block"
+                                                           :build/properties {:user.property/p3 "woot"}
                                                            :block/uuid pvalue-block-uuid
                                                            :build/keep-uuid? true}}}]}
           {:page {:block/title "page with block ref"}
@@ -384,9 +407,9 @@
          :pages-and-blocks
          [{:page {:block/title "page1"
                   :build/properties {:user.property/p1 "woot"}
-                  :build/tags [:user.class/ChildClass]}
+                  :build/tags #{:user.class/ChildClass}}
            :blocks [{:block/title "child object"
-                     :build/tags [:user.class/ChildClass2]}]}]}
+                     :build/tags #{:user.class/ChildClass2}}]}]}
         conn (db-test/create-conn-with-blocks original-data)
         conn2 (db-test/create-conn)
         imported-page (export-page-and-import-to-another-graph conn conn2 "page1")]
@@ -467,14 +490,14 @@
                      :build/properties {:user.property/date [:build/page {:build/journal 20250203}]}}
                     {:block/title "node block"
                      :build/properties {:user.property/node #{[:build/page {:block/title "page object"
-                                                                            :build/tags [:user.class/MyClass]}]
+                                                                            :build/tags #{:user.class/MyClass}}]
                                                               [:block/uuid block-object-uuid]
                                                               :logseq.class/Task}}}
                     {:block/title "map block"
                      :build/properties {:user.property/map {:foo :bar :num 2}}}]}
           {:page {:block/title "Blocks"}
            :blocks [{:block/title "myclass object"
-                     :build/tags [:user.class/MyClass]
+                     :build/tags #{:user.class/MyClass}
                      :block/uuid block-object-uuid
                      :build/keep-uuid? true}]}]}
         conn (db-test/create-conn-with-blocks original-data)
@@ -518,17 +541,290 @@
           :user.class/MyClass2 {:build/class-extends [:user.class/MyClass]
                                 :build/properties {:logseq.property/description "tests child class"}}}}
         conn (db-test/create-conn-with-blocks original-data)
-        conn2 (db-test/create-conn)
-        {:keys [init-tx block-props-tx] :as _txs}
-        (-> (sqlite-export/build-export @conn {:export-type :graph-ontology})
-            (sqlite-export/build-import @conn2 {}))
-        ;; _ (cljs.pprint/pprint _txs)
-        _ (d/transact! conn2 (concat init-tx block-props-tx))
+        conn2 (db-test/create-conn-with-import-map
+               (sqlite-export/build-export @conn {:export-type :graph-ontology}))
         _ (validate-db @conn2)
         imported-ontology (sqlite-export/build-export @conn2 {:export-type :graph-ontology})]
 
     (is (= (expand-properties (:properties original-data)) (:properties imported-ontology)))
     (is (= (expand-classes (:classes original-data)) (:classes imported-ontology)))))
+
+(deftest import-with-url-property-should-be-idempotent
+  (let [about-uuid (random-uuid)
+        export-edn
+        {:properties
+         {:user.property/url {:db/cardinality :db.cardinality/one
+                              :logseq.property/type :url
+                              :block/title "url"}
+          :user.property/about {:db/cardinality :db.cardinality/one
+                                :logseq.property/type :node
+                                :block/title "about"
+                                :block/uuid about-uuid
+                                :build/keep-uuid? true
+                                :build/properties {:user.property/url "https://example.com/about"}}}}
+        conn (db-test/create-conn-with-blocks {:properties (:properties export-edn)})
+        {:keys [init-tx block-props-tx misc-tx]}
+        (sqlite-export/build-import export-edn @conn {})]
+    (d/transact! conn (concat init-tx block-props-tx misc-tx))
+    (validate-db @conn)
+    (is (= "https://example.com/about"
+           (some-> (d/entity @conn :user.property/about)
+                   :user.property/url
+                   :block/title))
+        "URL value materializes as a property-value block")))
+
+(deftest export-graph-ontology-ignores-legacy-internal-class-properties
+  (let [legacy-property :logseq.property.embedding/hnsw-label-updated-at
+        original-data
+        {:properties {:user.property/p1 {:logseq.property/type :default}}
+         :classes {:user.class/MyClass {:build/class-properties [:user.property/p1]}}}
+        conn (db-test/create-conn-with-blocks original-data)
+        _ (d/transact! conn
+                       [{:db/ident legacy-property
+                         :block/uuid (random-uuid)
+                         :block/title "HNSW label updated-at"
+                         :block/tags :logseq.class/Property
+                         :logseq.property/built-in? true
+                         :logseq.property/type :number}
+                        {:db/id (:db/id (d/entity @conn :user.class/MyClass))
+                         :logseq.property.class/properties [legacy-property]}])
+        export-edn (sqlite-export/build-export @conn {:export-type :graph-ontology})]
+    (is (= [:user.property/p1]
+           (get-in export-edn [:classes :user.class/MyClass :build/class-properties])))
+    (is (not (contains? (:properties export-edn) legacy-property)))))
+
+(deftest graph-datom-import-drops-legacy-plugin-property-schema-attrs
+  (let [plugin-property :plugin.property.degrande-colors/mugpet_degrande_colors_controls
+        conn (db-test/create-conn-with-import-map
+              {:properties {plugin-property {:logseq.property/type :json}}
+               :pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"}]}]})
+        plugin-property-ent (d/entity @conn plugin-property)
+        _ (d/transact! conn [{:db/id (:db/id plugin-property-ent)
+                              :hide? true
+                              :public? false}])
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})
+        import-conn (sqlite-export/create-conn)
+        validation (sqlite-export/validate-import-txs
+                    (sqlite-export/build-import export-edn @import-conn {})
+                    @import-conn
+                    {:edn-label "exported EDN"})
+        tx-data (:tx-data validation)]
+    (is (nil? (:error validation)))
+    (is (has-datom? (:datoms export-edn) (:db/id plugin-property-ent) :hide? true))
+    (is (has-datom? (:datoms export-edn) (:db/id plugin-property-ent) :public? false))
+    (is (not (some #{[:db/add (:db/id plugin-property-ent) :hide? true]} tx-data)))
+    (is (not (some #{[:db/add (:db/id plugin-property-ent) :public? false]} tx-data)))))
+
+(deftest graph-export-keeps-referenced-recycled-closed-value-config
+  (let [property-id :plugin.property.degrande-colors/tldraw
+        closed-value-uuid (random-uuid)
+        conn (db-test/create-conn-with-import-map
+              {:properties {property-id {:logseq.property/type :default
+                                          :build/closed-values [{:value "tldraw"
+                                                                 :uuid closed-value-uuid}]}}
+               :pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"
+                                             :build/properties {property-id [:block/uuid closed-value-uuid]}}]}]})
+        closed-value (d/entity @conn [:block/uuid closed-value-uuid])
+        _ (d/transact! conn [{:db/id (:db/id closed-value)
+                              :logseq.property/deleted-at 1}])
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})
+        validation (sqlite-export/validate-export export-edn)]
+    (is (nil? (:error validation)))
+    (is (has-datom? (:datoms export-edn) (:db/id closed-value) :logseq.property/deleted-at 1))))
+
+(deftest graph-export-ignores-scalar-values-when-finding-referenced-closed-values
+  (let [property-id :user.property/datetime
+        conn (db-test/create-conn-with-import-map
+              {:properties {property-id {:logseq.property/type :datetime}}
+               :pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"
+                                             :build/properties {property-id 1779841453610}}]}]})
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})
+        validation (sqlite-export/validate-export export-edn)]
+    (is (nil? (:error validation)))
+    (is (has-datom? (:datoms export-edn) (:db/id (d/entity @conn property-id)) :logseq.property/type :datetime))))
+
+(deftest graph-export-uses-db-id-sorted-datoms
+  (let [conn (db-test/create-conn-with-import-map
+              {:properties {:user.property/p1 {:logseq.property/type :default}}
+               :pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"
+                                             :build/properties {:user.property/p1 "ok"}}]}]})
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})
+        datoms (:datoms export-edn)]
+    (is (= :graph (::sqlite-export/export-type export-edn)))
+    (is (= :datoms (::sqlite-export/graph-format export-edn)))
+    (is (vector? datoms))
+    (is (seq datoms))
+    (is (every? #(and (vector? %) (= 3 (count %))) datoms))
+    (is (not (contains? export-edn :pages-and-blocks)))
+    (is (= (sort (map first datoms))
+           (map first datoms))
+        "Graph EDN datoms should be sorted by db id")
+    (is (some #(= [(:db/id (db-test/find-block-by-content @conn "b1")) :block/title "b1"] %) datoms))))
+
+(deftest graph-export-omits-local-metadata-datoms
+  (let [excluded-kvs #{:logseq.kv/local-graph-uuid
+                       :logseq.kv/graph-uuid
+                       :logseq.kv/graph-local-tx
+                       :logseq.kv/remote-schema-version
+                       :logseq.kv/graph-rtc-e2ee?
+                       :logseq.kv/graph-remote?
+                       :logseq.kv/import-type
+                       :logseq.kv/imported-at
+                       :logseq.kv/graph-backup-folder
+                       :logseq.kv/graph-last-gc-at
+                       :logseq.kv/graph-git-sha}
+        excluded-attrs #{:block/tx-id
+                         :logseq.property.embedding/hnsw-label
+                         :logseq.property.embedding/hnsw-label-updated-at
+                         :logseq.property/created-by-ref
+                         :logseq.property.user/email
+                         :logseq.property.user/name
+                         :logseq.property.user/avatar}
+        conn (db-test/create-conn-with-import-map
+              {:pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"}]}]})
+        block (db-test/find-block-by-content @conn "b1")
+        user-uuid (random-uuid)
+        _ (d/transact! conn (concat
+                             (map (fn [kv-ident] {:db/ident kv-ident :kv/value (str kv-ident)})
+                                  excluded-kvs)
+                             [{:block/uuid user-uuid
+                               :block/title "Alice"
+                               :logseq.property.user/email "alice@example.com"
+                               :logseq.property.user/name "Alice"
+                               :logseq.property.user/avatar "avatar.png"}
+                              {:db/id (:db/id block)
+                               :block/tx-id 7
+                               :logseq.property.embedding/hnsw-label "label"
+                               :logseq.property.embedding/hnsw-label-updated-at 8
+                               :logseq.property/created-by-ref [:block/uuid user-uuid]}]))
+        datoms (:datoms (sqlite-export/build-export @conn {:export-type :graph}))]
+    (is (has-datom? datoms (:db/id block) :block/title "b1"))
+    (doseq [kv-ident excluded-kvs
+            :let [kv-eid (:db/id (d/entity @conn kv-ident))]]
+      (is (not-any? #(= kv-eid (first %)) datoms)
+          (str kv-ident " entity datoms should not be exported")))
+    (doseq [attr excluded-attrs]
+      (is (not (has-datom-attr? datoms attr))
+          (str attr " datoms should not be exported")))))
+
+(deftest graph-datom-export-import-is-idempotent
+  (let [closed-value-uuid (random-uuid)
+        original-data
+        {:properties {:user.property/closed {:logseq.property/type :default
+                                             :build/closed-values [{:value "closed"
+                                                                    :uuid closed-value-uuid}]}}
+         :pages-and-blocks [{:page {:block/title "page1"}
+                             :blocks [{:block/title "b1"
+                                       :build/properties {:user.property/closed [:block/uuid closed-value-uuid]}}]}]}
+        conn (db-test/create-conn-with-import-map original-data)
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})
+        valid-result (sqlite-export/validate-export export-edn)
+        _ (assert (not (:error valid-result)) "No error when importing export-edn into a new graph")
+        _ (validate-db (:db valid-result))
+        export-edn2 (sqlite-export/build-export (:db valid-result) {:export-type :graph})]
+    (is (= :datoms (::sqlite-export/graph-format export-edn)))
+    (is (= nil
+           (sqlite-export/diff-exports export-edn export-edn2))
+        "No diff between original datom export and export after importing into a new graph")))
+
+(deftest graph-datom-import-replaces-seeded-data
+  (let [source-conn (d/create-conn db-schema/schema)
+        ;; Shift subsequent built-in eids without leaving invalid datoms in the export.
+        _ (d/transact! source-conn [{:db/id 1 :block/uuid (random-uuid)}])
+        _ (d/transact! source-conn [[:db/retractEntity 1]])
+        _ (d/transact! source-conn (sqlite-create-graph/build-db-initial-data "{}"))
+        export-edn (sqlite-export/build-export @source-conn {:export-type :graph})
+        valid-result (sqlite-export/validate-export export-edn)
+        export-edn2 (some-> (:db valid-result)
+                            (sqlite-export/build-export {:export-type :graph}))]
+    (is (nil? (:error valid-result))
+        "Datom import should replace seeded graph data before importing graph datoms")
+    (is (= nil
+           (sqlite-export/diff-exports export-edn export-edn2))
+        "No diff after importing datoms with built-in entities at different db ids")))
+
+(deftest graph-datom-import-applies-schema-datoms-before-values
+  (let [conn (db-test/create-conn)
+        export-edn {::sqlite-export/export-type :graph
+                    ::sqlite-export/graph-format :datoms
+                    :datoms [[1 :user.property/many "a"]
+                             [1 :user.property/many "b"]
+                             [2 :db/ident :user.property/many]
+                             [2 :db/cardinality :db.cardinality/many]]}
+        {:keys [init-tx]} (sqlite-export/build-import export-edn @conn {})
+        _ (d/transact! conn init-tx)
+        values (->> (d/datoms @conn :eavt 1 :user.property/many)
+                    (map :v)
+                    set)]
+    (is (= #{"a" "b"} values)
+        "Datom import should apply dynamic schema datoms before values that use them")))
+
+(deftest graph-datom-import-applies-lookup-ref-targets-before-values
+  (let [conn (db-test/create-conn)
+        target-uuid (random-uuid)
+        export-edn {::sqlite-export/export-type :graph
+                    ::sqlite-export/graph-format :datoms
+                    :datoms [[1 :block/refs [:block/uuid target-uuid]]
+                             [2 :block/uuid target-uuid]]}
+        {:keys [init-tx]} (sqlite-export/build-import export-edn @conn {})]
+    (d/transact! conn init-tx)
+    (is (has-datom? (mapv (juxt :e :a :v) (d/datoms @conn :eavt))
+                    1 :block/refs 2)
+        "Datom import should apply lookup-ref targets before values that use them")))
+
+(deftest validate-export-rejects-invalid-graph-datoms
+  (let [validation (sqlite-export/validate-export
+                    {::sqlite-export/export-type :graph
+                     ::sqlite-export/graph-format :datoms
+                     :datoms [[1 :block/title "Orphan Page"]
+                              [1 :block/name "orphan page"]
+                              [1 :block/uuid #uuid "33333333-3333-4333-8333-000000000001"]
+                              [1 :block/tags 2]
+                              [2 :block/title "Page"]
+                              [2 :block/name "page"]
+                              [2 :db/ident :logseq.class/Page]
+                              [2 :block/uuid #uuid "33333333-3333-4333-8333-000000000002"]]})]
+    (is (string? (:error validation))
+        "Datom import validation should reject invalid graph datoms")
+    (is (re-find #"Exported EDN" (:error validation))
+        "Export validation error should describe exported EDN")
+    (is (not (contains? validation :db))
+        "Invalid export validation should not return a transient DB snapshot")))
+
+(deftest graph-datom-export-resolves-lookup-ref-values
+  (let [conn (d/create-conn db-schema/schema)
+        target-uuid (random-uuid)
+        _ (d/transact! conn [[:db/add 1 :user.property/ref [:block/uuid target-uuid]]
+                             [:db/add 2 :block/uuid target-uuid]])
+        export-edn (sqlite-export/build-export @conn {:export-type :graph})]
+    (is (has-datom? (:datoms export-edn) 1 :user.property/ref 2)
+        "Graph datom export should normalize lookup-ref values to entity ids")
+    (is (not (has-datom? (:datoms export-edn) 1 :user.property/ref [:block/uuid target-uuid]))
+        "Graph datom export should not keep lookup-ref values when the entity exists")))
+
+(deftest import-supports-legacy-structured-graph-edn
+  (let [conn (db-test/create-conn)
+        legacy-graph-export {::sqlite-export/export-type :graph
+                             :pages-and-blocks [{:page {:block/title "page1"}
+                                                 :blocks [{:block/title "b1"}]}]
+                             ::sqlite-export/graph-files [{:file/path "logseq/config.edn"
+                                                           :file/content "{:foo :bar}"}]
+                             ::sqlite-export/kv-values [{:db/ident :logseq.kv/test-import
+                                                         :kv/value "ok"}]}
+        {:keys [init-tx block-props-tx misc-tx]} (sqlite-export/build-import legacy-graph-export @conn {})]
+    (d/transact! conn (concat init-tx block-props-tx misc-tx))
+    (validate-db @conn)
+    (is (some? (db-test/find-page-by-title @conn "page1")))
+    (is (some? (db-test/find-block-by-content @conn "b1")))
+    (is (= "{:foo :bar}" (:file/content (first (d/q '[:find [(pull ?f [:file/content]) ...]
+                                                        :where [?f :file/path "logseq/config.edn"]]
+                                                      @conn)))))
+    (is (= "ok" (:kv/value (d/entity @conn :logseq.kv/test-import))))))
 
 (deftest import-view-blocks
   (let [original-data
@@ -550,12 +846,8 @@
                              (db-test/find-block-by-content db "b1")]
                             (remove nil?)
                             (mapv #(vector :block/uuid (:block/uuid %)))))
-        conn2 (db-test/create-conn)
-        {:keys [init-tx block-props-tx] :as _txs}
-        (-> (sqlite-export/build-export @conn {:export-type :view-nodes :rows (get-node-ids @conn)})
-            (sqlite-export/build-import @conn2 {}))
-        ;; _ (cljs.pprint/pprint _txs)
-        _ (d/transact! conn2 (concat init-tx block-props-tx))
+        conn2 (db-test/create-conn-with-import-map
+               (sqlite-export/build-export @conn {:export-type :view-nodes :rows (get-node-ids @conn)}))
         _ (validate-db @conn2)
         imported-nodes (sqlite-export/build-export @conn2 {:export-type :view-nodes
                                                            :rows (get-node-ids @conn2)})]
@@ -563,6 +855,26 @@
     (is (= (sort-pages-and-blocks (:pages-and-blocks original-data)) (:pages-and-blocks imported-nodes)))
     (is (= (expand-properties (:properties original-data)) (:properties imported-nodes)))
     (is (= (expand-classes (:classes original-data)) (:classes imported-nodes)))))
+
+(deftest export-grouped-view-nodes-by-uuid
+  (let [conn (db-test/create-conn-with-blocks
+              {:pages-and-blocks
+               [{:page {:block/title "page"}
+                 :blocks [{:block/title "Alpha"}
+                          {:block/title "Beta"}]}]})
+        block-uuids (mapv :block/uuid
+                          [(db-test/find-block-by-content @conn "Alpha")
+                           (db-test/find-block-by-content @conn "Beta")])
+        exported (sqlite-export/build-export
+                  @conn
+                  {:export-type :view-nodes
+                   :rows [["group" block-uuids]]
+                   :group-by? true})]
+    (is (= #{"Alpha" "Beta"}
+           (->> (:pages-and-blocks exported)
+                (mapcat :blocks)
+                (map :block/title)
+                set)))))
 
 (deftest import-selected-nodes
   (let [original-data
@@ -574,7 +886,7 @@
                                        :build/properties {:user.property/p1 "ok"}
                                        :build/children [{:block/title "b2"}]}
                                       {:block/title "b3"
-                                       :build/tags [:user.class/class1]
+                                       :build/tags #{:user.class/class1}
                                        :build/children [{:block/title "b4"}]}]}
                             {:page {:block/title "page2"}
                              :blocks [{:block/title "dont export"}]}]}
@@ -585,12 +897,8 @@
                              (db-test/find-page-by-title db "page2")]
                             (remove nil?)
                             (mapv #(vector :block/uuid (:block/uuid %)))))
-        conn2 (db-test/create-conn)
-        {:keys [init-tx block-props-tx] :as _txs}
-        (-> (sqlite-export/build-export @conn {:export-type :selected-nodes :node-ids (get-node-ids @conn)})
-            (sqlite-export/build-import @conn2 {}))
-        ;; _ (cljs.pprint/pprint _txs)
-        _ (d/transact! conn2 (concat init-tx block-props-tx))
+        conn2 (db-test/create-conn-with-import-map
+               (sqlite-export/build-export @conn {:export-type :selected-nodes :node-ids (get-node-ids @conn)}))
         _ (validate-db @conn2)
         imported-nodes (sqlite-export/build-export @conn2 {:export-type :selected-nodes :node-ids (get-node-ids @conn2)})]
 
@@ -600,8 +908,199 @@
     (is (= (expand-properties (:properties original-data)) (:properties imported-nodes)))
     (is (= (expand-classes (:classes original-data)) (:classes imported-nodes)))))
 
+(defn- page-child-titles
+  [db page-title]
+  (->> (db-test/find-page-by-title db page-title)
+       ldb/get-children
+       (remove :logseq.property/created-from-property)
+       (mapv :block/title)))
+
+(defn- normalize-reference-title
+  [title]
+  (if (re-find #"^Second " title) "Second" title))
+
+(deftest import-selected-nodes-preserves-sibling-order-with-internal-block-ref
+  ;; A referenced selected sibling keeps its position across EDN export/import.
+  (let [target-uuid (random-uuid)
+        original-data
+        {:pages-and-blocks
+         [{:page {:block/title "Example"}
+           :blocks [{:block/title "First"
+                     :block/uuid target-uuid
+                     :build/keep-uuid? true}
+                    {:block/title (str "Second " (page-ref/->page-ref target-uuid))}
+                    {:block/title "Third"}]}]}
+        conn (db-test/create-conn-with-blocks original-data)
+        node-ids (->> [(db-test/find-block-by-content @conn "First")
+                       (db-test/find-block-by-content @conn #"^Second ")
+                       (db-test/find-block-by-content @conn "Third")]
+                      (mapv #(vector :block/uuid (:block/uuid %))))
+        export (sqlite-export/build-export @conn {:export-type :selected-nodes :node-ids node-ids})
+        exported-blocks (:blocks (first (:pages-and-blocks export)))
+        exported-titles (mapv :block/title exported-blocks)
+        exported-uuids (keep :block/uuid exported-blocks)
+        conn2 (db-test/create-conn-with-import-map export)
+        _ (validate-db @conn2)
+        imported-target (db-test/find-block-by-content @conn2 "First")
+        imported-source (db-test/find-block-by-content @conn2 #"^Second ")]
+    (is (= ["First" "Second" "Third"]
+           (mapv normalize-reference-title exported-titles))
+        "Selected-node export keeps sibling document order")
+    (is (= 1 (count (filter #(= "First" %) exported-titles)))
+        "Referenced selected target is not appended again")
+    (is (= [target-uuid] (vec exported-uuids))
+        "Export keeps the selected target UUID once")
+    (is (= ["First" "Second" "Third"]
+           (mapv normalize-reference-title (page-child-titles @conn2 "Example")))
+        "Imported sibling order matches the selected source")
+    (is (= 1 (count (d/datoms @conn2 :avet :block/title "First")))
+        "Import creates a single target block")
+    (is (= target-uuid (:block/uuid imported-target))
+        "Imported target keeps its UUID")
+    (is (re-find (re-pattern (str target-uuid)) (:block/title imported-source))
+        "Imported block ref still resolves to the target")))
+
+(deftest import-selected-nodes-keeps-referenced-child-under-parent
+  ;; Selecting a parent plus a sibling that refs the parent's child must not
+  ;; promote that child to a page-level block on import.
+  (let [child-uuid (random-uuid)
+        original-data
+        {:pages-and-blocks
+         [{:page {:block/title "Hierarchy"}
+           :blocks [{:block/title "Parent"
+                     :build/children [{:block/title "Child"
+                                       :block/uuid child-uuid
+                                       :build/keep-uuid? true}]}
+                    {:block/title (str "Sibling " (page-ref/->page-ref child-uuid))}]}]}
+        conn (db-test/create-conn-with-blocks original-data)
+        node-ids (->> [(db-test/find-block-by-content @conn "Parent")
+                       (db-test/find-block-by-content @conn #"Sibling")]
+                      (mapv #(vector :block/uuid (:block/uuid %))))
+        export (sqlite-export/build-export @conn {:export-type :selected-nodes :node-ids node-ids})
+        exported-blocks (:blocks (first (:pages-and-blocks export)))
+        conn2 (db-test/create-conn-with-import-map export)
+        imported-parent (db-test/find-block-by-content @conn2 "Parent")
+        imported-child (db-test/find-block-by-content @conn2 "Child")]
+    (validate-db @conn2)
+    (is (= ["Parent" "Sibling"]
+           (->> exported-blocks (mapv :block/title) (mapv #(if (re-find #"Sibling" %) "Sibling" %))))
+        "Export does not append the nested child as a selected root")
+    (is (= [child-uuid]
+           (mapv :block/uuid (mapcat :build/children exported-blocks)))
+        "Child stays nested under the selected parent in the export")
+    (is (= ["Parent" "Sibling"]
+           (->> (page-child-titles @conn2 "Hierarchy")
+                (mapv #(if (re-find #"Sibling" %) "Sibling" %))))
+        "Imported child is not promoted to a page-level sibling")
+    (is (= child-uuid (:block/uuid imported-child)))
+    (is (= (:block/uuid imported-parent)
+           (:block/uuid (:block/parent imported-child)))
+        "Imported child remains under the selected parent")))
+
+(deftest import-block-that-references-its-destination
+  ;; Pasting a block that refs the destination must still replace the
+  ;; destination. build-block-import-options appends that replacement after the
+  ;; destination's shallow content-ref export.
+  (let [dest-uuid (random-uuid)
+        original-data
+        {:pages-and-blocks
+         [{:page {:block/title "page1"}
+           :blocks [{:block/title (str "source " (page-ref/->page-ref dest-uuid))}
+                    {:block/title "destination"
+                     :block/uuid dest-uuid
+                     :build/keep-uuid? true}]}]}
+        conn (db-test/create-conn-with-blocks original-data)
+        imported (export-block-and-import-to-another-block conn conn #"source" "destination")
+        dest (d/entity @conn [:block/uuid dest-uuid])]
+    (is (re-find #"source" (get-in imported [::sqlite-export/block :block/title]))
+        "Re-exported destination has the pasted source title")
+    (is (re-find #"source" (:block/title dest))
+        "Destination block content is replaced")
+    (is (re-find (re-pattern (str dest-uuid)) (:block/title dest))
+        "Pasted source still references the destination UUID")))
+
+(deftest import-selected-nodes-edn-with-duplicate-keep-uuid-target
+  ;; Repeated UUIDs retain their first position when importing EDN directly.
+  (let [target-uuid (random-uuid)
+        export {:pages-and-blocks
+                [{:page {:block/title "Example"}
+                  :blocks [{:block/title "First"
+                            :block/uuid target-uuid
+                            :build/keep-uuid? true}
+                           {:block/title (str "Second " (page-ref/->page-ref target-uuid))}
+                           {:block/title "Third"}
+                           {:block/title "First"
+                            :block/uuid target-uuid
+                            :build/keep-uuid? true}]}]
+                ::sqlite-export/export-type :selected-nodes}
+        conn (db-test/create-conn-with-import-map export)
+        imported-target (db-test/find-block-by-content @conn "First")
+        imported-source (db-test/find-block-by-content @conn #"^Second ")]
+    (validate-db @conn)
+    (is (= ["First" "Second" "Third"]
+           (mapv normalize-reference-title (page-child-titles @conn "Example")))
+        "Import keeps first/document order when the export repeats a keep-uuid target")
+    (is (= 1 (count (d/datoms @conn :avet :block/title "First")))
+        "Duplicate keep-uuid target does not create a second visible target")
+    (is (= target-uuid (:block/uuid imported-target)))
+    (is (re-find (re-pattern (str target-uuid)) (:block/title imported-source))
+        "Imported block ref still resolves to the target")))
+
+(deftest import-duplicate-blocks-preserves-unique-descendants
+  (let [child-uuid (random-uuid)
+        branch-uuid (random-uuid)
+        export {:pages-and-blocks
+                [{:page {:block/title "Example"}
+                  :blocks [{:block/title "Parent"
+                            :build/children
+                            [{:block/title "Child"
+                              :block/uuid child-uuid
+                              :build/keep-uuid? true
+                              :build/children [{:block/title "Branch"
+                                                :block/uuid branch-uuid
+                                                :build/keep-uuid? true}]}]}
+                           {:block/title "Tail"}
+                           {:block/title "Child"
+                            :block/uuid child-uuid
+                            :build/keep-uuid? true
+                            :build/children
+                            [{:block/title "Branch"
+                              :block/uuid branch-uuid
+                              :build/keep-uuid? true
+                              :build/children [{:block/title "Leaf"}]}
+                             {:block/title "Sibling"}]}]}]}
+        conn (db-test/create-conn-with-import-map export)
+        child (db-test/find-block-by-content @conn "Child")
+        branch (db-test/find-block-by-content @conn "Branch")]
+    (is (= ["Parent" "Tail"] (page-child-titles @conn "Example")))
+    (is (= ["Child"]
+           (mapv :block/title (ldb/get-children (db-test/find-block-by-content @conn "Parent")))))
+    (is (= ["Branch" "Sibling"] (mapv :block/title (ldb/get-children child))))
+    (is (= ["Leaf"] (mapv :block/title (ldb/get-children branch))))))
+
+(deftest export-selected-nodes-with-missing-node
+  (let [conn (db-test/create-conn-with-blocks
+              {:pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"}]}]})
+        block (db-test/find-block-by-content @conn "b1")
+        result (try
+                 {:export (sqlite-export/build-export
+                           @conn
+                           {:export-type :selected-nodes
+                            :node-ids [[:block/uuid (:block/uuid block)]
+                                       [:block/uuid (random-uuid)]]})}
+                 (catch :default e
+                   {:error (ex-message e)}))]
+    (is (nil? (:error result)) (:error result))
+    (is (some? (:export result)) "Selected nodes export is present")
+    (when-let [export (:export result)]
+      (is (= ["b1"]
+             (mapv :block/title (mapcat :blocks (:pages-and-blocks export)))))
+      (is (nil? (:error (sqlite-export/validate-export export)))))))
+
 (defn- build-original-graph-data
-  [& {:keys [exclude-namespaces?]}]
+  [& {:keys [exclude-namespaces? add-built-in-pages?]
+      :or {add-built-in-pages? true}}]
   (let [internal-block-uuid (random-uuid)
         favorited-uuid (random-uuid)
         block-pvalue-uuid (random-uuid)
@@ -662,7 +1161,7 @@
                     {:block/title "b2" :build/properties {:user.property/node #{[:block/uuid page-object-uuid]}}}
                     {:block/title "b3" :build/properties {:user.property/node #{[:block/uuid page-object-uuid]}}}
                     {:block/title "Example advanced query",
-                     :build/tags [:logseq.class/Query],
+                     :build/tags #{:logseq.class/Query},
                      :build/properties
                      {:logseq.property/query
                       {:build/property-value :block
@@ -675,24 +1174,24 @@
                      {:user.property/url
                       {:build/property-value :block
                        :block/title "https://example.com"
-                       :build/tags [:user.class/MyClass]}}}]}
+                       :build/tags #{:user.class/MyClass}}}}]}
           {:page {:block/title "page object"
                   :block/uuid page-object-uuid
                   :build/keep-uuid? true}
            :blocks []}
-          {:page {:block/title "page2" :build/tags [:user.class/MyClass2]}
+          {:page {:block/title "page2" :build/tags #{:user.class/MyClass2}}
            :blocks [{:block/title "hola" :block/uuid internal-block-uuid :build/keep-uuid? true}
                     {:block/title "myclass object 1"
-                     :build/tags [:user.class/MyClass]
+                     :build/tags #{:user.class/MyClass}
                      :block/uuid block-pvalue-uuid
                      :build/keep-uuid? true}
                     (cond-> {:block/title "myclass object 2"
-                             :build/tags [:user.class/MyClass]}
+                             :build/tags #{:user.class/MyClass}}
                       (not exclude-namespaces?)
                       (merge {:block/uuid property-pvalue-uuid
                               :build/keep-uuid? true}))
                     {:block/title "myclass object 3"
-                     :build/tags [:user.class/MyClass]
+                     :build/tags #{:user.class/MyClass}
                      :block/uuid page-pvalue-uuid
                      :build/keep-uuid? true}
                     {:block/title "ref blocks"
@@ -719,30 +1218,7 @@
           {:page {:block/uuid class2-uuid}
            :blocks [{:block/title "class2 block1"}]}
           {:page {:block/uuid property-uuid}
-           :blocks [{:block/title "property block1"}]}
-          ;; built-in pages
-          {:page {:block/title "Library" :build/properties {:logseq.property/built-in? true}}
-           :blocks []}
-          {:page {:block/title "Quick add" :build/properties {:logseq.property/built-in? true
-                                                              :logseq.property/hide? true}}, :blocks []}
-          {:page {:block/title "Contents" :build/properties {:logseq.property/built-in? true}}
-           :blocks [{:block/title "right sidebar"}]}
-          {:page {:block/title common-config/favorites-page-name
-                  :build/properties {:logseq.property/built-in? true, :logseq.property/hide? true}}
-           :blocks [(ldb/build-favorite-tx favorited-uuid)]}
-          {:page {:block/title common-config/views-page-name
-                  :build/properties {:logseq.property/built-in? true, :logseq.property/hide? true}}
-           :blocks [{:block/title "All"
-                     :build/properties {:logseq.property/view-for :logseq.class/Task
-                                        :logseq.property.view/feature-type :class-objects}}
-                    {:block/title "All"
-                     :build/properties {:logseq.property/view-for :user.class/MyClass
-                                        :logseq.property.view/feature-type :class-objects}}
-                    {:block/title "Linked references",
-                     :build/properties
-                     {:logseq.property.view/type :logseq.property.view/type.list,
-                      :logseq.property.view/feature-type :linked-references,
-                      :logseq.property/view-for [:block/uuid journal-uuid]}}]}]
+           :blocks [{:block/title "property block1"}]}]
          ::sqlite-export/graph-files
          [{:file/path "logseq/config.edn"
            :file/content "{:foo :bar}"}
@@ -754,38 +1230,60 @@
            :file/content ""}
           {:file/path "logseq/publish.js"
            :file/content ""}]
-         :build-existing-tx? true}]
-    original-data))
+         :build-existing-tx? true}
+        ;; Some of these built-ins are only here to make assertions pass
+        built-in-pages
+        [{:page {:block/title "Library" :build/properties {:logseq.property/built-in? true}}
+          :blocks []}
+         {:page {:block/title "Quick add" :build/properties {:logseq.property/built-in? true
+                                                             :logseq.property/hide? true}}, :blocks []}
+         {:page {:block/title "Recycle"
+                 :build/properties {:logseq.property/built-in? true
+                                    :logseq.property/hide? true}}
+          :blocks []}
+         {:page {:block/title "Contents" :build/properties {:logseq.property/built-in? true}}
+          :blocks [{:block/title "right sidebar"}]}
+         {:page {:block/title common-config/favorites-page-name
+                 :build/properties {:logseq.property/built-in? true, :logseq.property/hide? true}}
+          :blocks [(ldb/build-favorite-tx favorited-uuid)]}
+         {:page {:block/title common-config/views-page-name
+                 :build/properties {:logseq.property/built-in? true, :logseq.property/hide? true}}
+          :blocks [{:block/title "All"
+                    :build/properties {:logseq.property/view-for :logseq.class/Task
+                                       :logseq.property.view/feature-type :class-objects}}
+                   {:block/title "All"
+                    :build/properties {:logseq.property/view-for :user.class/MyClass
+                                       :logseq.property.view/feature-type :class-objects}}
+                   {:block/title "Linked references",
+                    :build/properties
+                    {:logseq.property.view/type :logseq.property.view/type.list,
+                     :logseq.property.view/feature-type :linked-references,
+                     :logseq.property/view-for [:block/uuid journal-uuid]}}]}]]
+    (cond-> original-data
+      add-built-in-pages?
+      (update :pages-and-blocks into built-in-pages))))
 
-(deftest import-graph
+(deftest ^:long import-graph
   (let [original-data (build-original-graph-data)
-        conn (db-test/create-conn-with-blocks (dissoc original-data ::sqlite-export/graph-files))
+        conn (db-test/create-conn-with-import-map original-data)
         ;; set to an unobtainable version to test this ident
         _ (d/transact! conn [{:db/ident :logseq.kv/schema-version :kv/value {:major 1 :minor 0}}])
-        original-kv-values (remove #(= :logseq.kv/schema-version (:db/ident %))
-                                   (d/q '[:find [(pull ?b [:db/ident :kv/value]) ...] :where [?b :kv/value]] @conn))
-        _ (d/transact! conn (::sqlite-export/graph-files original-data))
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
         conn2 (db-test/create-conn)
         imported-graph (export-graph-and-import-to-another-graph conn conn2 {})]
 
-    ;; (cljs.pprint/pprint (set (:pages-and-blocks original-data)))
-    ;; (cljs.pprint/pprint (set (:pages-and-blocks imported-graph)))
-    ;; (cljs.pprint/pprint (butlast (clojure.data/diff (sort-pages-and-blocks (:pages-and-blocks original-data))
-    ;;                                                 (:pages-and-blocks imported-graph))))
-    (is (= (sort-pages-and-blocks (:pages-and-blocks original-data)) (:pages-and-blocks imported-graph)))
+    (is (= nil
+           (sqlite-export/diff-exports export-map imported-graph))
+        "No diff between original datom export and export after importing into a new graph")
     (is (= 1 (count (d/datoms @conn2 :avet :block/title "page object")))
         "No duplicate pages for pvalue uuids used more than once")
-    (is (= (expand-properties (:properties original-data)) (:properties imported-graph)))
-    (is (= (expand-classes (:classes original-data)) (:classes imported-graph)))
-    (is (= (::sqlite-export/graph-files original-data) (::sqlite-export/graph-files imported-graph))
-        "All :file/path entities are imported")
-    (is (= original-kv-values (::sqlite-export/kv-values imported-graph))
-        "All :kv/value entities are imported except for ignored ones")
-    (is (not= (:kv/value (d/entity @conn :logseq.kv/schema-version))
-              (:kv/value (d/entity @conn2 :logseq.kv/schema-version)))
-        "Ignored :kv/value is not updated")))
+    ;; :graph-human intentionally strips :logseq.kv/schema-version from exports so the frontend can set it
+    (when (= :graph graph-export-type)
+      (is (= (:kv/value (d/entity @conn :logseq.kv/schema-version))
+             (:kv/value (d/entity @conn2 :logseq.kv/schema-version)))
+          "Raw datom import preserves kv values exactly"))))
 
-(deftest import-graph-with-timestamps
+(deftest ^:long import-graph-with-timestamps
   (let [original-data* (build-original-graph-data)
         original-data (-> original-data*
                           (update :pages-and-blocks
@@ -802,33 +1300,172 @@
                                     (mapv #(let [now (js/Date.)]
                                              (merge % {:file/created-at now :file/last-modified-at now}))
                                           files))))
-        conn (db-test/create-conn-with-blocks (dissoc original-data ::sqlite-export/graph-files))
-        _ (d/transact! conn (::sqlite-export/graph-files original-data))
+        conn (db-test/create-conn-with-import-map original-data)
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type
+                                                      :graph-options {:include-timestamps? true}})
         conn2 (db-test/create-conn)
         imported-graph (export-graph-and-import-to-another-graph conn conn2 {:include-timestamps? true})]
 
-    ;; (cljs.pprint/pprint (butlast (clojure.data/diff (sort-pages-and-blocks (:pages-and-blocks original-data))
-    ;;                                                 (:pages-and-blocks imported-graph))))
-    (is (= (sort-pages-and-blocks (:pages-and-blocks original-data)) (:pages-and-blocks imported-graph)))
-    (is (= (expand-properties (:properties original-data)) (:properties imported-graph)))
-    (is (= (expand-classes (:classes original-data)) (:classes imported-graph)))
-    (is (= (::sqlite-export/graph-files original-data) (::sqlite-export/graph-files imported-graph))
-        "All :file/path entities are imported")))
+    (is (= nil
+           (sqlite-export/diff-exports export-map imported-graph))
+        "No diff between original datom export and export after importing into a new graph")))
 
-(deftest import-graph-with-exclude-namespaces
+(deftest ^:long import-graph-with-exclude-namespaces
   (let [original-data (build-original-graph-data {:exclude-namespaces? true})
-        conn (db-test/create-conn-with-blocks (dissoc original-data ::sqlite-export/graph-files))
-        _ (d/transact! conn (::sqlite-export/graph-files original-data))
-        conn2 (db-test/create-conn-with-blocks
-               {:properties (update-vals (:properties original-data) #(dissoc % :build/properties))
-                :classes (update-vals (:classes original-data) #(dissoc % :build/properties))})
+        conn (db-test/create-conn-with-import-map original-data)
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type
+                                                      :graph-options {:exclude-namespaces #{:user}}})
+        ;; :graph-human drops the excluded namespace from the export, so the import target
+        ;; must already define the user-namespace ontology that the pages-and-blocks reference
+        conn2 (if (= :graph-human graph-export-type)
+                (db-test/create-conn-with-blocks
+                 {:properties (update-vals (:properties original-data) #(dissoc % :build/properties))
+                  :classes (update-vals (:classes original-data) #(dissoc % :build/properties))})
+                (db-test/create-conn))
         imported-graph (export-graph-and-import-to-another-graph conn conn2 {:exclude-namespaces #{:user}})]
 
-    ;; (cljs.pprint/pprint (butlast (clojure.data/diff (sort-pages-and-blocks (:pages-and-blocks original-data))
-    ;;                                                 (:pages-and-blocks imported-graph))))
-    (is (= (sort-pages-and-blocks (:pages-and-blocks original-data)) (:pages-and-blocks imported-graph)))
-    (is (= (::sqlite-export/graph-files original-data) (::sqlite-export/graph-files imported-graph))
-        "All :file/path entities are imported")))
+    (is (= nil
+           (sqlite-export/diff-exports export-map imported-graph))
+        "Graph export with :exclude-namespaces roundtrips exactly")))
+
+(deftest ^:long graph-is-idempotent-across-import-and-export
+  (let [original-data (build-original-graph-data)
+        conn (db-test/create-conn-with-import-map original-data)
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
+        valid-result (sqlite-export/validate-export export-map)
+        _ (assert (not (:error valid-result)) "No error when importing export-map into new graph")
+        _ (validate-db (:db valid-result))
+        export-map2 (sqlite-export/build-export (:db valid-result) {:export-type graph-export-type})]
+    ;; (cljs.pprint/pprint (sqlite-export/diff-exports export-map export-map2))
+    (is (= nil
+           (sqlite-export/diff-exports export-map export-map2))
+        "No diff between original export and export after importing into a new graph")))
+
+(deftest graph-with-property-alias-is-idempotent
+  (let [property-alias-uuid (random-uuid)
+        original-data
+        {:properties
+         {:user.property/referrerURL
+          {:logseq.property/type :default
+           :block/alias #{[:block/uuid property-alias-uuid]}}}
+         :pages-and-blocks
+         [{:page {:block/title "Referrer"
+                  :block/uuid property-alias-uuid
+                  :build/keep-uuid? true}
+           :blocks []}]}
+        conn (db-test/create-conn-with-import-map original-data)
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
+        valid-result (sqlite-export/validate-export export-map)
+        _ (assert (not (:error valid-result)) "No error when importing export-map into new graph")
+        _ (validate-db (:db valid-result))
+        export-map2 (sqlite-export/build-export (:db valid-result) {:export-type graph-export-type})]
+    (is (some? (:block/alias (d/entity @conn :user.property/referrerURL)))
+        "Property's :block/alias is preserved after import")
+    (is (some? (:block/alias (d/entity (:db valid-result) :user.property/referrerURL)))
+        "Property's :block/alias is present after datom import")
+    (is (= nil
+           (sqlite-export/diff-exports export-map export-map2))
+        "No diff between original export and export after importing into a new graph")))
+
+(deftest ^:long import-graph-preserves-property-history
+  (let [now (common-util/time-ms)
+        original-data
+        {:properties {:user.property/num {:logseq.property/type :number}
+                      :user.property/node {:logseq.property/type :node
+                                           :db/cardinality :db.cardinality/many}}
+         :pages-and-blocks [{:page {:block/title "page1"}
+                             :blocks [{:block/title "num block"
+                                       :build/properties {:user.property/num 44}}
+                                      {:block/title "status block"
+                                       :build/properties {:logseq.property/status :logseq.property/status.doing}}
+                                      {:block/title "node block"}
+                                      {:block/title "object 1"}
+                                      {:block/title "object 2"}]}]}
+        conn (db-test/create-conn-with-import-map original-data)
+        num-block (db-test/find-block-by-content @conn "num block")
+        status-block (db-test/find-block-by-content @conn "status block")
+        node-block (db-test/find-block-by-content @conn "node block")
+        original-property-history
+        [{:block/uuid (random-uuid)
+          :block/created-at now
+          :logseq.property.history/block [:block/uuid (:block/uuid num-block)]
+          :logseq.property.history/property :user.property/num
+          :logseq.property.history/scalar-value 42}
+         {:block/uuid (random-uuid)
+          :block/created-at (+ now 1000)
+          :logseq.property.history/block [:block/uuid (:block/uuid num-block)]
+          :logseq.property.history/property :user.property/num
+          :logseq.property.history/scalar-value 44}
+         {:block/uuid (random-uuid)
+          :block/created-at now
+          :logseq.property.history/block [:block/uuid (:block/uuid node-block)]
+          :logseq.property.history/property :user.property/node
+          :logseq.property.history/ref-value [:block/uuid (:block/uuid (db-test/find-block-by-content @conn "object 1"))]}
+         {:block/uuid (random-uuid)
+          :block/created-at (+ now 1000)
+          :logseq.property.history/block [:block/uuid (:block/uuid node-block)]
+          :logseq.property.history/property :user.property/node
+          :logseq.property.history/ref-value [:block/uuid (:block/uuid (db-test/find-block-by-content @conn "object 2"))]}
+         {:block/uuid (random-uuid)
+          :block/created-at now
+          :logseq.property.history/block [:block/uuid (:block/uuid status-block)]
+          :logseq.property.history/property :logseq.property/status
+          :logseq.property.history/ref-value :logseq.property/status.todo}
+         {:block/uuid (random-uuid)
+          :block/created-at (+ now 1000)
+          :logseq.property.history/block [:block/uuid (:block/uuid status-block)]
+          :logseq.property.history/property :logseq.property/status
+          :logseq.property.history/ref-value :logseq.property/status.doing}]
+        _ (d/transact! conn original-property-history)
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
+        valid-result (sqlite-export/validate-export export-map)
+        _ (assert (not (:error valid-result)) "No error when importing export-map into new graph")
+        _ (validate-db (:db valid-result))
+        export-map2 (sqlite-export/build-export (:db valid-result) {:export-type graph-export-type})]
+    (is (= nil
+           (sqlite-export/diff-exports export-map export-map2))
+        "No diff between original export and export after importing into a new graph")
+    (is (= (count original-property-history)
+           (count (d/datoms (:db valid-result) :avet :logseq.property.history/block)))
+        "Original property history datoms are imported")))
+
+;; When a built-in property appears in :build/class-properties alongside
+;; user-defined properties, the per-class order must survive a round-trip
+(deftest import-graph-preserves-class-properties-order-with-built-in
+  (let [original-data
+        {:properties {:user.property/url {:logseq.property/type :default}
+                      :user.property/about {:logseq.property/type :default}}
+         :classes {:user.class/UrlFirst {:build/class-properties [:user.property/url :logseq.property/status]}
+                   :user.class/StatusFirst {:build/class-properties [:logseq.property/status :user.property/about]}}}
+        conn (db-test/create-conn-with-import-map original-data)
+        ;; Simulate a UI-built graph where the user positioned :logseq.property/status
+        ;; ahead of the user-defined properties referenced from the same classes.
+        _ (d/transact! conn [{:db/ident :logseq.property/status :block/order "a0"}])
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
+        valid-result (sqlite-export/validate-export export-map)
+        _ (assert (not (:error valid-result)) "No error when importing export-map into new graph")
+        export-map2 (sqlite-export/build-export (:db valid-result) {:export-type graph-export-type})]
+    (is (= nil
+           (sqlite-export/diff-exports export-map export-map2))
+        "No diff between original export and export after importing into a new graph")))
+
+(deftest import-graph-preserves-graph-files-order
+  (let [conn (db-test/create-conn-with-import-map {})
+        ;; Transact files one at a time in non-alphabetical order to ensure
+        ;; the test isn't satisfied just by happening to query in input order.
+        _ (doseq [file [{:file/path "logseq/publish.js" :file/content ""}
+                        {:file/path "logseq/custom.css" :file/content ".foo {}"}
+                        {:file/path "logseq/publish.css" :file/content ""}
+                        {:file/path "logseq/custom.js" :file/content "// hi"}
+                        {:file/path "logseq/config.edn" :file/content "{:foo :bar}"}]]
+            (d/transact! conn [file]))
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type})
+        valid-result (sqlite-export/validate-export export-map)
+        _ (assert (not (:error valid-result)) "No error when importing export-map into new graph")
+        export-map2 (sqlite-export/build-export (:db valid-result) {:export-type graph-export-type})]
+    (is (= nil
+           (sqlite-export/diff-exports export-map export-map2))
+        "No diff between original export and export after importing into a new graph")))
 
 (deftest import-graph-with-different-property-value-cases
   (let [pvalue-uuid1 (random-uuid)
@@ -841,21 +1478,29 @@
          :pages-and-blocks
          [{:page {:block/title "page1"}
            :blocks [{:block/title "block with pvalue that has :build/tags"
-                     :build/properties {:user.property/default {:build/property-value :block
-                                                                :block/title "tags pvalue"
-                                                                :build/tags [:user.class/C1]}}}
+                     :build/properties {:user.property/default
+                                        {:build/property-value :block
+                                         :block/title "tags pvalue"
+                                         :build/tags #{:user.class/C1}}}}
                     {:block/title "block with pvalue that has a view"
                      :build/properties {:user.property/default {:build/property-value :block
                                                                 :block/title "view pvalue"
                                                                 :block/uuid pvalue-uuid1
                                                                 :build/keep-uuid? true}}}
+                    {:block/title "block with pvalue that has children"
+                     :build/properties {:user.property/default
+                                        {:build/property-value :block
+                                         :block/title "children pvalue"
+                                         :build/children
+                                         [{:block/title "c1" :build/tags #{:user.class/C1}}
+                                          {:block/title "c2" :build/properties {:user.property/default "c21"}}]}}}
                     {:block/title "block with pvalue map in a :many property"
                      :build/properties
                      {:user.property/default-many
                       #{"yep"
                         {:build/property-value :block
                          :block/title ":many pvalue"
-                         :build/tags [:user.class/C1]}}}}]}
+                         :build/tags #{:user.class/C1}}}}}]}
           {:page {:block/title "$$$views2"}
            :blocks [{:block/title "Unlinked references",
                      :build/properties
@@ -865,12 +1510,14 @@
                       :logseq.property/view-for
                       [:block/uuid pvalue-uuid1]}}]}]}
         conn (db-test/create-conn-with-blocks (assoc original-data :build-existing-tx? true))
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type
+                                                      :graph-options {:exclude-built-in-pages? true}})
         conn2 (db-test/create-conn)
         imported-graph (export-graph-and-import-to-another-graph conn conn2 {:exclude-built-in-pages? true})]
 
-    (is (= (expand-properties (:properties original-data)) (:properties imported-graph)))
-    (is (= (expand-classes (:classes original-data)) (:classes imported-graph)))
-    (is (= (sort-pages-and-blocks (:pages-and-blocks original-data)) (:pages-and-blocks imported-graph)))))
+    (is (= nil
+           (sqlite-export/diff-exports export-map imported-graph))
+        "Property value entities roundtrip through graph datoms")))
 
 (defn- test-import-existing-page [import-options expected-page-properties]
   (let [original-data
@@ -903,24 +1550,17 @@
         ;; _ (cljs.pprint/pprint _txs)
         _ (d/transact! conn (concat init-tx block-props-tx))
         _ (validate-db @conn)
-        expected-pages-and-blocks
-        [{:block/uuid page-uuid
-          :build/keep-uuid? true,
-          :block/title "existing page"
-          :build/properties
-          expected-page-properties}
-         {:build/properties
-          {:user.property/node
-           #{[:block/uuid page-uuid]}},
-          :block/title "page1"}
-         {:build/properties
-          {:user.property/node
-           #{[:block/uuid page-uuid]}},
-          :block/title "page2"}]
-        exported-graph (sqlite-export/build-export @conn {:export-type :graph
-                                                          :graph-options {:exclude-built-in-pages? true}})]
-    (is (= expected-pages-and-blocks
-           (map :page (:pages-and-blocks exported-graph)))
+        existing-page (db-test/find-page-by-title @conn "existing page")
+        page1 (db-test/find-page-by-title @conn "page1")
+        page2 (db-test/find-page-by-title @conn "page2")]
+    (is (= page-uuid (:block/uuid existing-page)))
+    (is (= expected-page-properties
+           (select-keys (db-test/readable-properties existing-page)
+                        (keys expected-page-properties))))
+    (is (= #{page-uuid}
+           (set (map :block/uuid (:user.property/node page1)))))
+    (is (= #{page-uuid}
+           (set (map :block/uuid (:user.property/node page2))))
         "page uuid of 'existing page' is preserved across imports even when its assigned a temporary
          uuid to relate it to other nodes")))
 
@@ -933,3 +1573,127 @@
     (test-import-existing-page {:existing-pages-keep-properties? true}
                                {:logseq.property/description "first description"
                                 :logseq.property/exclude-from-graph-view true})))
+
+(deftest build-export-omits-empty-build-properties
+  (let [conn (db-test/create-conn-with-blocks
+              {:properties {:user.property/p1 {:logseq.property/type :default}}
+               :classes {:user.class/C1 {:build/class-properties [:user.property/p1]}}
+               :pages-and-blocks [{:page {:block/title "page1"}
+                                   :blocks [{:block/title "b1"
+                                             :build/tags [:user.class/C1]}]}]})
+        page (db-test/find-page-by-title @conn "page1")
+        export-edn (sqlite-export/build-export @conn {:export-type :page :page-id (:db/id page)})
+        empty-build-properties (atom [])]
+    (walk/postwalk (fn [e]
+                     (when (and (map? e) (= {} (:build/properties e)))
+                       (swap! empty-build-properties conj e))
+                     e)
+                   export-edn)
+    (is (empty? @empty-build-properties)
+        "Export should omit :build/properties when it would otherwise be an empty map")))
+
+(deftest import-graph-with-assets
+  (let [asset-uuid (random-uuid)
+        asset2-uuid (random-uuid)
+        original-data
+        {:pages-and-blocks
+         [{:page {:block/title "page1"}
+           :blocks [{:block/title "asset block"
+                     :block/uuid asset-uuid
+                     :build/keep-uuid? true
+                     :build/tags #{:logseq.class/Asset}
+                     :build/properties {:logseq.property.asset/type "pdf"
+                                        :logseq.property.asset/checksum "abc"
+                                        :logseq.property.asset/size 42}}
+                    {:block/title "annotation block"
+                     :build/tags #{:logseq.class/Pdf-annotation}
+                     :build/properties {:logseq.property/asset [:block/uuid asset-uuid]}}]}
+          {:page {:block/title "page2"}
+           :blocks [{:block/title "asset image block"
+                     :block/uuid asset2-uuid
+                     :build/keep-uuid? true
+                     :build/tags #{:logseq.class/Asset}
+                     :build/properties {:logseq.property.asset/type "png"
+                                        :logseq.property.asset/checksum "img-checksum"
+                                        :logseq.property.asset/width 100
+                                        :logseq.property.asset/height 200
+                                        :logseq.property.asset/size 300}}
+                    {:block/title "annotation with image"
+                     :build/tags #{:logseq.class/Pdf-annotation}
+                     :build/properties {:logseq.property.pdf/hl-image [:block/uuid asset2-uuid]}}]}]}
+        conn (db-test/create-conn-with-blocks original-data)
+        conn2 (db-test/create-conn)
+        imported-graph (export-graph-and-import-to-another-graph conn conn2 {:exclude-built-in-pages? true})
+        export-map (sqlite-export/build-export @conn {:export-type graph-export-type
+                                                      :graph-options {:exclude-built-in-pages? true}})
+        annotation-block (db-test/find-block-by-content @conn2 "annotation block")
+        annotation-image (db-test/find-block-by-content @conn2 "annotation with image")]
+    (is (= nil
+           (sqlite-export/diff-exports export-map imported-graph))
+        "Asset graph datoms roundtrip exactly")
+    (is (= [:block/uuid asset-uuid]
+           [:block/uuid (:block/uuid (:logseq.property/asset annotation-block))])
+        ":logseq.property/asset should preserve the asset ref")
+    (is (= [:block/uuid asset2-uuid]
+           [:block/uuid (:block/uuid (:logseq.property.pdf/hl-image annotation-image))])
+        ":logseq.property.pdf/hl-image should preserve the asset ref")))
+
+(defn- call-validate-local-db
+  [orig-validate db opts]
+  (if (seq opts)
+    (apply orig-validate db (apply concat opts))
+    (orig-validate db)))
+
+(deftest validate-import-txs-tx-scope-validates-only-touched-entities
+  (let [conn (db-test/create-conn-with-blocks
+              {:pages-and-blocks [{:page {:block/title "existing-page"}
+                                   :blocks [{:block/title "existing-block"}]}]})
+        existing-page (db-test/find-page-by-title @conn "existing-page")
+        _ (d/transact! conn [{:db/id (:db/id existing-page)
+                              :not-a-real-attr true}])
+        export-map {:pages-and-blocks [{:page {:block/title "imported-page"}
+                                        :blocks [{:block/title "imported-block"}]}]}
+        txs (sqlite-export/build-import export-map @conn {})
+        orig-validate db-validate/validate-local-db!]
+    (testing "tx scope ignores untouched invalid entities and passes entity-ids"
+      (let [tx-calls (atom [])]
+        (with-redefs [db-validate/validate-local-db!
+                      (fn [db & {:as opts}]
+                        (swap! tx-calls conj opts)
+                        (call-validate-local-db orig-validate db opts))]
+          (let [result (sqlite-export/validate-import-txs txs @conn {:validate-scope :tx
+                                                                    :edn-label "tx-scope EDN"})
+                entity-ids (set (:entity-ids (first @tx-calls)))
+                graph-eids (set (map :e (d/datoms @conn :eavt)))]
+            (is (nil? (:error result)))
+            (is (= 1 (count @tx-calls)))
+            (is (seq entity-ids))
+            (is (not (contains? entity-ids (:db/id existing-page))))
+            (is (< (count entity-ids) (count graph-eids)))))))
+    (testing "graph scope still validates the whole db"
+      (let [graph-calls (atom [])]
+        (with-redefs [db-validate/validate-local-db!
+                      (fn [db & {:as opts}]
+                        (swap! graph-calls conj opts)
+                        (call-validate-local-db orig-validate db opts))]
+          (let [result (db-test/silence-stderr
+                        (sqlite-export/validate-import-txs txs @conn {:edn-label "graph-scope EDN"}))]
+            (is (some? (:error result)))
+            (is (re-find #"validation error" (:error result)))
+            (is (= 1 (count @graph-calls)))
+            (is (nil? (:entity-ids (first @graph-calls))))))))))
+
+(deftest validate-import-txs-tx-scope-rejects-invalid-tx
+  (let [conn (db-test/create-conn)
+        txs {:init-tx [{:db/id -1
+                        :block/uuid (random-uuid)
+                        :block/title 123
+                        :block/name "invalid-imported-page"
+                        :block/created-at 1
+                        :block/updated-at 1
+                        :block/tags :logseq.class/Page}]}]
+    (db-test/silence-stderr
+     (let [result (sqlite-export/validate-import-txs txs @conn {:validate-scope :tx
+                                                               :edn-label "invalid tx EDN"})]
+       (is (some? (:error result)))
+       (is (re-find #"validation error" (:error result)))))))

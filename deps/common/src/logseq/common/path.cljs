@@ -51,17 +51,6 @@
   [path]
   (second (split-ext path)))
 
-(defn safe-filename?
-  "Safe filename on all platforms"
-  [fname]
-  (and (not (string/blank? fname))
-       (< (count fname) 255)
-       (not (or (re-find #"[\/?<>\\:*|\"]" fname)
-                (re-find #"^\.+$" fname)
-                (re-find #"[\. ]$" fname)
-                (re-find #"(?i)^(COM[0-9]|CON|LPT[0-9]|NUL|PRN|AUX|com[0-9]|con|lpt[0-9]|nul|prn|aux)\..+" fname)
-                (re-find #"[\u0000-\u001f\u0080-\u009f]" fname)))))
-
 (defn- path-join-internal
   "Joins the given path segments into a single path, handling relative paths,
   '..' and '.' normalization."
@@ -141,29 +130,37 @@
                  [])
          (join-fn))))
 
+(defn- preserve-file-url-win-drive
+  [scheme encoded-path]
+  (cond-> encoded-path
+    (= scheme "file:")
+    (string/replace #"^/([a-zA-Z])%3[Aa](?=/|$)" "/$1:")))
+
 (defn url-join
   "Segments are not URL-encoded"
   [base-url & segments]
-  (let [^js url (js/URL. (safe-decode-uri-component base-url))
-        scheme (.-protocol url)
+  (let [custom-scheme (re-find #"^[a-zA-Z0-9_+\-\.]+://" base-url)
+        custom-scheme? (and custom-scheme (not= custom-scheme "file://"))
+        base-url (cond-> base-url
+                   custom-scheme? (string/replace-first custom-scheme "file://"))
+        ^js url (try
+                  (js/URL. (safe-decode-uri-component base-url))
+                  (catch :default e
+                    (js/console.error "Failed to construct URL in url-join:" base-url e)
+                    (js/URL. "file:///")))
+        scheme (if custom-scheme?
+                 (string/replace custom-scheme "//" "")
+                 (.-protocol url))
         path (.-pathname url)
         domain (or (not-empty (.-host url))
-                   (if (string/starts-with? path "/") "" "/"))
-        encoded-new-path (apply uri-path-join-internal path segments)]
+                   (if (or custom-scheme? (string/starts-with? path "/")) "" "/"))
+        encoded-new-path (->> (apply uri-path-join-internal path segments)
+                              (preserve-file-url-win-drive scheme))]
     (str scheme "//" domain encoded-new-path)))
 
 (defn path-join
   "Join path segments, or URL base and path segments"
   [base & segments]
-  (cond
-    ;; For debugging
-    ; (nil? base)
-    ; (js/console.log "path join with nil global directory" segments)
-    (= base "")
-    (js/console.error "BUG: should not join with empty dir" segments)
-    :else
-    nil)
-
   (if (is-file-url? base)
     (apply url-join base segments)
     (let [rejoined-path (apply path-join-internal base segments)]
@@ -196,12 +193,20 @@
 
 (defn url-normalize
   [origin-url]
-  (let [^js url (js/URL. (safe-decode-uri-component origin-url))
-        scheme (.-protocol url)
-        domain (or (not-empty (.-host url)) "/")
-        path (.-pathname url)
-        encoded-new-path (uri-path-join-internal path)]
-    (str scheme "//" domain encoded-new-path)))
+  (let [^js url (try
+                  (js/URL. (safe-decode-uri-component origin-url))
+                  (catch :default e
+                    (js/console.error "Failed to construct URL in url-normalize:" origin-url e)
+                    nil))
+        scheme (when url (.-protocol url))
+        domain (when url (or (not-empty (.-host url)) "/"))
+        path (when url (.-pathname url))
+        encoded-new-path (when url
+                           (->> (uri-path-join-internal path)
+                                (preserve-file-url-win-drive scheme)))]
+    (if url
+      (str scheme "//" domain encoded-new-path)
+      origin-url)))
 
 (defn path-normalize
   "Normalize path or URL"
@@ -219,25 +224,36 @@
   (if (is-file-url? original-url)
     ;; NOTE: URL type is not consistent across all protocols
     ;; Check file:// and assets://, pathname behavior is different
-    (let [^js url (try
-                    (js/URL. (string/replace (safe-decode-uri-component original-url) "assets://" "file://"))
-                    (catch :default e
-                      (js/console.error "invalid URL:"
-                                        (str "original-url: " original-url
-                                             " url: " (string/replace (safe-decode-uri-component original-url) "assets://" "file://")))
-                      (throw e)))
-          path (.-pathname url)
-          host (.-host url)
-          path (if (string/starts-with? path "///")
-                 (subs path 2)
-                 path)
-          path (if (re-find #"(?i)^/[a-zA-Z]:" path) ;; Win path fix
-                 (subs path 1)
-                 path)]
-      (if (string/blank? host)
-        path
-        (str "//" host path)))
+    (if-let [^js url (try
+                       (js/URL. (string/replace (safe-decode-uri-component original-url) "assets://" "file://"))
+                       (catch :default e
+                         (js/console.error "Failed to construct URL in url-to-path:" original-url e)
+                         nil))]
+      (let [path (.-pathname url)
+            host (.-host url)
+            path (if (string/starts-with? path "///")
+                   (subs path 2)
+                   path)
+            ;; assets:// URLs protect a Windows drive colon as
+            ;; /logseq__colon/ (see electron.utils/
+            ;; decode-protected-assets-schema-path); restore it before the
+            ;; drive-letter rule below so it resolves to a native C:/ path
+            path (string/replace path "/logseq__colon/" ":/")
+            path (if (re-find #"(?i)^/[a-zA-Z]:" path) ;; Win path fix
+                   (subs path 1)
+                   path)]
+        (if (string/blank? host)
+          path
+          (str "//" host path)))
+      original-url)
     original-url))
+
+(defn file-url-or-path->path
+  "Converts a file URL to a local filesystem path."
+  [s]
+  (if (is-file-url? s)
+    (url-to-path s)
+    s))
 
 (defn trim-dir-prefix
   "Trim dir prefix from path"
@@ -253,31 +269,6 @@
         (js/console.error "unhandled trim-base" base-path sub-path)
         nil))))
 
-(defn relative-path
-  "Get relative path from base path.
-   Works for both path and URL."
-  [base-path sub-path]
-  (let [base-path (path-normalize base-path)
-        sub-path (path-normalize sub-path)
-        is-url? (is-file-url? base-path)]
-    (if (string/starts-with? sub-path base-path)
-      (if is-url?
-        (safe-decode-uri-component (string/replace (subs sub-path (count base-path)) #"^/+", ""))
-        (string/replace (subs sub-path (count base-path)) #"^/+", ""))
-      ;; append as many ..
-      ;; NOTE: This is a buggy impl, relative-path is different when base-path is a file or a dir
-      (let [base-segs (string/split base-path #"/" -1)
-            path-segs (string/split sub-path #"/" -1)
-            common-segs (take-while #(= (first %) (second %)) (map vector base-segs path-segs))
-            base-segs (drop (count common-segs) base-segs)
-            remain-segs (drop (count common-segs) path-segs)
-            base-prefix (apply str (repeat (max 0 (dec (count base-segs))) "../"))]
-        (js/console.error (js/Error. "buggy relative-path") base-path sub-path)
-        #_{:clj-kondo/ignore [:path-invalid-construct/string-join]}
-        (if is-url?
-          (safe-decode-uri-component (str base-prefix (string/join "/" remain-segs)))
-          (str base-prefix (string/join "/" remain-segs)))))))
-
 (defn parent
   "Parent, containing directory"
   [path]
@@ -286,44 +277,11 @@
     (path-normalize (str path "/.."))
     nil))
 
-(defn resolve-relative-path
-  "Assume current-path is a file"
-  [current-path rel-path]
-  (if-let [base-dir (parent current-path)]
-    (path-join base-dir rel-path)
-    rel-path))
-
-(defn get-relative-path
-  "Assume current-path is a file, and target-path is a file or directory.
-   Return relative path from current-path to target-path.
-   Works for both path and URL. Also works for relative path.
-   The opposite operation is `resolve-relative-path`"
-  [current-path target-path]
-  (let [base-path (parent current-path)
-        sub-path (path-normalize target-path)
-        is-url? (is-file-url? base-path)
-        base-segs (if base-path
-                    (string/split base-path #"/" -1)
-                    [])
-        path-segs (string/split sub-path #"/" -1)
-        common-segs (take-while #(= (first %) (second %)) (map vector base-segs path-segs))
-        base-segs (drop (count common-segs) base-segs)
-        remain-segs (drop (count common-segs) path-segs)
-        base-prefix (apply str (repeat (max 0 (count base-segs)) "../"))]
-    #_{:clj-kondo/ignore [:path-invalid-construct/string-join]}
-    (if is-url?
-      (safe-decode-uri-component (str base-prefix (string/join "/" remain-segs)))
-      (str base-prefix (string/join "/" remain-segs)))))
-
 ;; compat
 (defn basename
   [path]
   (let [path (string/replace path #"/+$" "")]
     (filename path)))
-
-(defn dirname
-  [path]
-  (parent path))
 
 (defn absolute?
   "Whether path `p` is absolute."

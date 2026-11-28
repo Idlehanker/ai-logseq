@@ -7,6 +7,7 @@
             ["path" :as node-path]
             [clojure.string :as string]
             [electron.utils :refer [fetch extract-zip] :as utils]
+            [electron.github-api :as github-api]
             [electron.logger :as logger]
             [electron.configs :as cfgs]
             [electron.window :refer [get-all-windows]]))
@@ -30,7 +31,11 @@
             (> (- (js/Date.now) @*last-valid-github-api) (* 1000 60)))
     (let [target github-api-1]
       (-> (fetch (str target "/rate_limit") {:timeout 2000})
-          (p/then #(when (not= (.-status %) 200) (throw (js/Error. (.-statusText %)))))
+          (p/then (fn [^js res]
+                    (p/let [body (when (= 200 (.-status res))
+                                   (-> (.json res) (p/catch (constantly nil))))]
+                      (when-not (github-api/proxy-usable? (.-status res) body)
+                        (throw (js/Error. (str "GitHub API proxy unusable: " (.-status res) " " (.-statusText res))))))))
           (p/then #(do (reset! *github-api target) (debug "INFO: use github api - " target)))
           (p/catch #(do (reset! *github-api github-api-0) (debug "ERR: valid github api - " %)))
           (p/finally #(reset! *last-valid-github-api (js/Date.now)))))))
@@ -57,7 +62,7 @@
               endpoint     (api url-suffix)
               ^js res      (fetch endpoint {:timeout (* 1000 5)})
               illegal-text (when-not (= 200 (.-status res)) (.text res))
-              _            (when-not (string/blank? illegal-text) (throw (js/Error. (str "Github API Failed(" (.-status res) ") " illegal-text))))
+              _            (when-not (string/blank? illegal-text) (throw (js/Error. (str "GitHub API Failed(" (.-status res) ") " illegal-text))))
               _            (debug "Release latest:" endpoint ":status" (.-status res))
               res          (response-transform res)
               res          (.json res)
@@ -184,7 +189,7 @@
   includes the following keys:
 * :only-check - When set to true, this only fetches the latest version without installing
 * :plugin-action - When set to 'install', installs the specific :version given
-* :repo - A Github repo, not a logseq repo, e.g. user/repo"
+* :repo - A GitHub repo, not a logseq repo, e.g. user/repo"
   [{:keys [version repo only-check plugin-action] :as item}]
   (if repo
     (let [action          (keyword plugin-action)

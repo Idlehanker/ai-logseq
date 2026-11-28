@@ -1,120 +1,78 @@
 (ns frontend.components.page
-  (:require ["/frontend/utils" :as utils]
-            [clojure.string :as string]
+  (:require [clojure.string :as string]
             [dommy.core :as dom]
-            [frontend.components.block :as component-block]
+            [frontend.components.block :as block]
+            [frontend.components.block.breadcrumb :as block-breadcrumb]
+            [frontend.components.block.breadcrumb-model :as breadcrumb-model]
             [frontend.components.class :as class-component]
-            [frontend.components.content :as content]
             [frontend.components.db-based.page :as db-page]
             [frontend.components.editor :as editor]
+            [frontend.components.graph-actions :as graph-actions]
             [frontend.components.library :as library]
             [frontend.components.objects :as objects]
             [frontend.components.plugins :as plugins]
+            [frontend.components.property :as property-component]
             [frontend.components.property.config :as property-config]
             [frontend.components.query :as query]
+            [frontend.components.recycle :as recycle]
             [frontend.components.reference :as reference]
             [frontend.components.scheduled-deadlines :as scheduled]
-            [frontend.components.svg :as svg]
             [frontend.config :as config]
             [frontend.context.i18n :refer [t]]
             [frontend.date :as date]
-            [frontend.db :as db]
-            [frontend.db-mixins :as db-mixins]
             [frontend.db.async :as db-async]
-            [frontend.db.model :as model]
+            [frontend.db.hooks :as db-hooks]
             [frontend.extensions.graph :as graph]
-            [frontend.extensions.graph.pixi :as pixi]
-            [frontend.handler.common :as common-handler]
-            [frontend.handler.config :as config-handler]
             [frontend.handler.editor :as editor-handler]
-            [frontend.handler.graph :as graph-handler]
             [frontend.handler.notification :as notification]
             [frontend.handler.page :as page-handler]
             [frontend.handler.route :as route-handler]
             [frontend.handler.user :as user-handler]
-            [frontend.mixins :as mixins]
+            [frontend.rfx :as rfx]
             [frontend.state :as state]
             [frontend.ui :as ui]
             [frontend.util :as util]
+            [frontend.util.entity :as entity]
             [frontend.util.text :as text-util]
             [goog.object :as gobj]
+            [io.factorhouse.hsx.core :as hsx]
             [logseq.common.config :as common-config]
-            [logseq.common.util :as common-util]
             [logseq.db :as ldb]
-            [logseq.db.frontend.db :as db-db]
             [logseq.shui.hooks :as hooks]
             [logseq.shui.ui :as shui]
             [promesa.core :as p]
-            [reitit.frontend.easy :as rfe]
-            [rum.core :as rum]))
+            [reitit.frontend.easy :as rfe]))
 
 (defn- get-page-name
-  [state]
-  (let [route-match (first (:rum/args state))]
-    (get-in route-match [:parameters :path :name])))
+  [route-match]
+  (get-in route-match [:parameters :path :name]))
 
-;; Named block links only works on web (and publishing)
-(if util/web-platform?
-  (defn- get-block-uuid-by-block-route-name
-    "Return string block uuid for matching :name and :block-route-name params or
-    nil if not found"
-    [state]
-    ;; Only query if block name is in the route
-    (when-let [route-name (get-in (first (:rum/args state))
-                                  [:parameters :path :block-route-name])]
-      (->> (model/get-block-by-page-name-and-block-route-name
-            (state/get-current-repo)
-            (get-page-name state)
-            route-name)
-           :block/uuid
-           str)))
-  (def get-block-uuid-by-block-route-name (constantly nil)))
+(defn- get-block-route-name
+  [route-match]
+  (when util/web-platform?
+    (get-in route-match [:parameters :path :block-route-name])))
 
-(defn- open-root-block!
-  [state]
-  (let [[_ block _ sidebar? preview?] (:rum/args state)]
-    (when (and
-           (or preview?
-               (not (contains? #{:home :all-journals} (state/get-current-route))))
-           (not sidebar?))
-      (when (and (string/blank? (:block/title block))
-                 (not preview?))
-        (editor-handler/edit-block! block :max)))))
+(declare page-cp page-inner)
 
-(rum/defc page-blocks-inner <
-  {:did-mount (fn [state]
-                (open-root-block! state)
-                state)}
-  [page-e blocks config sidebar? _preview? _block-uuid]
-  (when page-e
-    (let [hiccup (component-block/->hiccup blocks config {})]
-      [:div.page-blocks-inner {:style {:min-height 29}}
-       (rum/with-key
-         (content/content (str (:block/uuid page-e))
-                          {:hiccup   hiccup
-                           :sidebar? sidebar?})
-         (str (:block/uuid page-e) "-hiccup"))])))
-
-(declare page-cp)
-
-(rum/defc add-button-inner
-  [block {:keys [container-id editing?] :as config*}]
-  (let [*ref (rum/use-ref nil)
-        has-children? (:block/_parent block)
-        page? (ldb/page? block)
+(hsx/defc add-button-inner
+  [block child-uuids {:keys [container-id editing? block?] :as config*}]
+  (let [*ref (hooks/use-ref nil)
+        has-children? (seq child-uuids)
+        page? (entity/page? block)
         opacity-class (cond
                         (and editing? has-children?) "opacity-0"
                         (and (util/mobile?)
-                             (or (some-> (:block/title (last (ldb/sort-by-order (:block/_parent block)))) string/blank?)
-                                 (and (not has-children?) (string/blank? (:block/title block)))))
+                             (not has-children?)
+                             (string/blank? (:block/title block)))
                         "opacity-0"
                         (util/mobile?) "opacity-50"
                         has-children? "opacity-0"
                         :else "opacity-50")
         config (dissoc config* :page)]
-    (when (or page? (util/mobile?))
+    (when (or page? block? (util/mobile?))
       [:div.ls-block.block-add-button.flex-1.flex-col.rounded-sm.cursor-text.transition-opacity.ease-in.duration-100.!py-0
-       {:class opacity-class
+       {:class (util/classnames [opacity-class
+                                 {"ls-block-content-indent" block?}])
         :parentblockid (:db/id block)
         :ref *ref
         :on-click (fn [e]
@@ -122,11 +80,13 @@
                       (util/stop e)
                       (state/set-state! :editor/container-id container-id)
                       (editor-handler/api-insert-new-block! "" (merge config
-                                                                      {:block-uuid (:block/uuid block)}))))
+                                                                      (if page?
+                                                                        {:page (:block/uuid block)}
+                                                                        {:block-uuid (:block/uuid block)})))))
         :on-mouse-over (fn []
                          (when-not (and (util/mobile?) editing?)
-                           (let [ref (rum/deref *ref)
-                                 prev-block (util/get-prev-block-non-collapsed (rum/deref *ref) {:up-down? true})]
+                           (let [ref (hooks/deref *ref)
+                                 prev-block (util/get-prev-block-non-collapsed (hooks/deref *ref) {:up-down? true})]
                              (cond
                                (and prev-block (dom/has-class? prev-block "is-blank"))
                                (dom/add-class! ref "opacity-0")
@@ -135,8 +95,8 @@
                                :else
                                (dom/add-class! ref "opacity-100")))))
         :on-mouse-leave #(do
-                           (dom/remove-class! (rum/deref *ref) "opacity-50")
-                           (dom/remove-class! (rum/deref *ref) "opacity-100"))
+                           (dom/remove-class! (hooks/deref *ref) "opacity-50")
+                           (dom/remove-class! (hooks/deref *ref) "opacity-100"))
         :on-key-down (fn [^js e]
                        (util/stop e)
                        (when (= "Enter" (util/ekey e))
@@ -144,98 +104,182 @@
         :tab-index 0}
        [:div.flex.flex-row
         [:div.flex.items-center {:style {:height 28
-                                         :margin-left (if (util/mobile?)
-                                                        (if page? 0 18)
-                                                        22)}}
+                                         :margin-left (cond
+                                                        (and block? (not (util/mobile?))) 6
+                                                        (util/mobile?) (if page? 0 18)
+                                                        :else 22)}}
          [:span.bullet-container
           [:span.bullet]]]]])))
 
-(rum/defc add-button < rum/reactive
-  [block config]
-  (let [editing? (state/sub :editor/editing?)]
-    (add-button-inner block (assoc config :editing? editing?))))
+(hsx/defc add-button
+  [block child-uuids config]
+  (let [editing? (rfx/use-sub [:editor/editing?])]
+    (add-button-inner block child-uuids (assoc config :editing? editing?))))
 
-(rum/defcs page-blocks-cp < rum/reactive db-mixins/query
-  [state block* {:keys [sidebar? hide-add-button? journals?] :as config}]
-  (when-let [id (:db/id block*)]
-    (let [block (db/sub-block id)
-          block-id (:block/uuid block)
-          block? (not (db/page? block))
-          full-children (->> (:block/_parent block)
-                             ldb/sort-by-order)
-          mobile-length-limit 50
-          [children more?] (if (and (> (count full-children) mobile-length-limit) (util/mobile?) journals?)
-                             [(take mobile-length-limit full-children) true]
-                             [full-children false])
-          quick-add-page-id (:db/id (db-db/get-built-in-page (db/get-db) common-config/quick-add-page-name))
-          children (cond
-                     (and (= id quick-add-page-id)
-                          (user-handler/user-uuid)
-                          (ldb/get-graph-rtc-uuid (db/get-db)))
-                     (editor-handler/get-user-quick-add-blocks)
+(defn page-membership-resource-key
+  [page-uuid membership-kind user-uuid]
+  (case membership-kind
+    :normal nil
+    :class [:page-membership page-uuid :class]
+    :property [:page-membership page-uuid :property]
+    :quick-add (when (uuid? user-uuid)
+                 [:page-membership page-uuid :quick-add user-uuid])
+    (throw (ex-info "Unsupported page membership kind"
+                    {:membership-kind membership-kind}))))
 
-                     (ldb/class? block)
-                     (remove (fn [b] (contains? (set (map :db/id (:block/tags b))) (:db/id block))) children)
+(defn- page-membership-kind
+  [page user-uuid]
+  (cond
+    (entity/class? page) :class
+    (entity/property? page) :property
+    (and (= (:block/title page) common-config/quick-add-page-name)
+         (uuid? user-uuid)) :quick-add
+    :else :normal))
 
-                     (ldb/property? block)
-                     (remove (fn [b] (some? (get b (:db/ident block)))) children)
+(defn- page-render-config
+  [page option document-mode?]
+  (merge {:id (str (:block/uuid page))
+          :db/id (:db/id page)
+          :current-page-title (if (entity/page? page)
+                                (:block/title page)
+                                (get-in page [:block/page :block/title]))
+          :block? (not (entity/page? page))
+          :editor-box editor/box
+          :document/mode? document-mode?
+          :library? (ldb/library? page)}
+         option))
 
-                     :else
-                     children)
-          config (assoc config :library? (ldb/library? block))]
-      (cond
-        (and
-         (not block?)
-         (not config/publishing?)
-         (empty? children) block)
-        (add-button block config)
+(defn- render-stable-page
+  [page]
+  (dissoc page :block/tx-id :block/updated-at))
 
-        :else
-        (let [document-mode? (state/sub :document/mode?)
-              hiccup-config (merge
-                             {:id (str (:block/uuid block))
-                              :db/id (:db/id block)
-                              :block? block?
-                              :editor-box editor/box
-                              :document/mode? document-mode?}
-                             config)
-              config (common-handler/config-with-document-mode hiccup-config)
-              blocks (if block? [block] (db/sort-by-order children block))]
-          [:div.relative
-           (page-blocks-inner block blocks config sidebar? false block-id)
-           (when more?
-             (shui/button {:variant :ghost
-                           :class "text-muted-foreground w-full"
-                           :on-click (fn [] (route-handler/redirect-to-page! (:block/uuid block)))}
-                          "Load more"))
-           (when-not more?
-             (when-not hide-add-button?
-               (add-button block config)))])))))
+(hsx/defc normal-page-root
+  [page-uuid config hide-add-button?]
+  (let [page (db-hooks/use-block-projection page-uuid render-stable-page)
+        child-uuids (db-hooks/use-children page-uuid)]
+    (when page
+      (block/with-library-child-uuids
+       config
+       child-uuids
+       (fn [visible-uuids]
+         [:div.page-blocks-inner.relative
+          (when (or (seq visible-uuids) (:current-page? config))
+            (block/page-root-virtual-list config visible-uuids))
+          (when (and (not config/publishing?)
+                     (or (empty? visible-uuids)
+                         (not hide-add-button?)))
+            (add-button page visible-uuids config))])))))
 
-(rum/defc today-queries < rum/reactive
-  [repo today? sidebar?]
+(hsx/defc special-page-root
+  [page-uuid membership-kind user-uuid config hide-add-button?]
+  (let [page (db-hooks/use-block-projection page-uuid render-stable-page)
+        membership-key (page-membership-resource-key page-uuid membership-kind user-uuid)
+        child-uuids (db-hooks/use-resource membership-key)]
+    (when page
+      [:div.page-blocks-inner.relative
+       (when (or (seq child-uuids) (:current-page? config))
+         (block/page-root-virtual-list config child-uuids))
+       (when (and (not config/publishing?)
+                  (or (empty? child-uuids)
+                      (not hide-add-button?)))
+         (add-button page child-uuids config))])))
+
+(defn- hide-block-route-add-button?
+  "Leaf property values are not containers; do not offer a create-sub-block control."
+  [block hide-add-button?]
+  (or hide-add-button? (entity/leaf-property-value? block)))
+
+(hsx/defc block-route-root
+  [block-uuid block config hide-add-button?]
+  (let [child-uuids (db-hooks/use-children block-uuid)
+        {:keys [status value error]}
+        (db-hooks/use-block-projection-snapshot
+         (get-in block [:block/page :block/uuid]) :block/title)
+        config (assoc config :current-page-title value)]
+    (case status
+      :ready
+      [:div.page-blocks-inner.relative
+       (block/page-root-virtual-list config [block-uuid])
+       (when-not (hide-block-route-add-button? block hide-add-button?)
+         (add-button block child-uuids config))]
+      (:loading :missing) nil
+      :error (throw error))))
+
+(hsx/defc page-blocks-cp
+  [page {:keys [hide-add-button? on-page-blocks-rendered] :as option}]
+  (hooks/use-effect!
+   (fn []
+     (when on-page-blocks-rendered
+       (on-page-blocks-rendered))))
+  (let [document-mode? (rfx/use-sub [:document/mode?])
+        config (cond-> (page-render-config page option document-mode?)
+                 ;; Only the standalone page route window-renders its outliner;
+                 ;; pages embedded in views, journals, sidebar, or previews
+                 ;; render their blocks in full.
+                 (:current-page? option)
+                 (assoc :virtualize? true))
+        page-uuid (:block/uuid page)
+        user-uuid-string (user-handler/user-uuid)
+        user-uuid (when (and (string? user-uuid-string)
+                             (util/uuid-string? user-uuid-string))
+                    (uuid user-uuid-string))
+        membership-kind (page-membership-kind page user-uuid)]
+    (if (entity/page? page)
+      (if (= :normal membership-kind)
+        (normal-page-root page-uuid config hide-add-button?)
+        (special-page-root page-uuid membership-kind user-uuid config
+                           hide-add-button?))
+      (block-route-root page-uuid page config hide-add-button?))))
+
+(hsx/defc journal-page
+  [journal-uuid option]
+  (let [page (db-hooks/use-block-projection journal-uuid render-stable-page)
+        child-uuids (db-hooks/use-children journal-uuid)
+        document-mode? (rfx/use-sub [:document/mode?])]
+    (when page
+      (let [container-id (or (:container-id option)
+                             (state/get-container-id [:journal-page journal-uuid]))
+            config (assoc (page-render-config page option document-mode?)
+                          :container-id container-id)
+            page-blocks-content
+            [:div.page-blocks-inner.relative
+             (block/plain-block-list config child-uuids)
+             (when-not (:hide-add-button? option)
+               (add-button page child-uuids config))]]
+        (page-inner (assoc option
+                           :page page
+                           :journals? true
+                           :container-id container-id
+                           :page-blocks-content page-blocks-content))))))
+
+(hsx/defc today-queries
+  [repo page today? sidebar?]
   (when (and today? (not sidebar?))
-    (let [queries (get-in (state/sub-config repo) [:default-queries :journals])]
+    (let [queries (get-in (state/config-for-repo (rfx/use-sub [:config]) repo)
+                          [:default-queries :journals])]
       (when (seq queries)
         [:div#today-queries
          (for [query queries]
            (let [query' (assoc query :collapsed? true)]
-             (rum/with-key
-               (ui/catch-error
-                (ui/component-error "Failed default query:" {:content (pr-str query')})
-                (query/custom-query (component-block/wrap-query-components
-                                     {:editor-box editor/box
-                                      :page page-cp
-                                      :built-in-query? true
-                                      :today-query? true})
-                                    query'))
-               (str repo "-custom-query-" (:query query')))))]))))
+             (with-meta
+               [:<>
+                (ui/catch-error
+                 (ui/component-error (t :page/default-query-error) {:content (pr-str query')})
+                 (query/custom-query (block/wrap-query-components
+                                      {:editor-box editor/box
+                                       :page page-cp
+                                       :built-in-query? true
+                                       :today-query? true
+                                       :current-page-title (:block/title page)
+                                       :today-day (date/today-journal-day)})
+                                     query'))]
+               {:key (str repo "-custom-query-" (:query query'))})))]))))
 
-(rum/defc db-page-title-actions
+(hsx/defc db-page-title-actions
   [page]
   [:div.ls-page-title-actions
    [:div.flex.flex-row.items-center.gap-2
-    (when-not (:logseq.property/icon (db/entity (:db/id page)))
+    (when-not (:logseq.property/icon page)
       (shui/button
        {:variant :ghost
         :size :sm
@@ -243,37 +287,37 @@
         :on-click (fn [e]
                     (state/pub-event! [:editor/new-property {:property-key "Icon"
                                                              :block page
-                                                             :target (.-target e)}]))}
-       "Add icon"))
+                                                             :target (.-currentTarget e)}]))}
+       (t :command.editor/add-property-icon)))
 
     (shui/button
      {:variant :ghost
       :size :sm
       :class "px-2 py-0 h-6 text-xs text-muted-foreground"
       :on-click (fn [e]
-                  (if (ldb/property? page)
+                  (if (entity/property? page)
                     (shui/popup-show!
-                     (.-target e)
+                     (.-currentTarget e)
                      (fn []
                        [:div.ls-property-dropdown
                         (property-config/property-dropdown page nil {})])
                      {:align :center
                       :as-dropdown? true
                       :dropdown-menu? true})
-                    (let [opts (cond-> {:block page :target (.-target e)}
-                                 (ldb/class? page)
+                    (let [opts (cond-> {:block page :target (.-currentTarget e)}
+                                 (entity/class? page)
                                  (assoc :class-schema? true))]
                       (state/pub-event! [:editor/new-property opts]))))}
      (cond
-       (ldb/class? page)
-       "Add tag property"
-       (ldb/property? page)
-       "Configure"
+       (entity/class? page)
+       (t :class/add-property)
+       (entity/property? page)
+       (t :ui/configure)
        :else
-       "Set property"))]])
+       (t :property/set-property)))]])
 
-(rum/defc db-page-title
-  [page {:keys [sidebar? journals? container-id tag-dialog?]}]
+(hsx/defc db-page-title
+  [page {:keys [sidebar? journals? container-id tag-dialog? display-title block-metadata-ready?]}]
   (let [with-actions? (not config/publishing?)]
     [:div.ls-page-title.flex.flex-1.w-full.content.items-start.title
      {:class "title"
@@ -284,7 +328,7 @@
                                                                   :page-entity page})))}
 
      [:div.w-full.relative
-      (component-block/block-container
+      (block/block-container
        {:id (str (:block/uuid page))
         :page-title? true
         :page-title-actions-cp (when (and with-actions?
@@ -294,10 +338,12 @@
         :hide-title? sidebar?
         :sidebar? sidebar?
         :tag-dialog? tag-dialog?
+        :display-title display-title
         :hide-children? true
         :container-id container-id
         :show-tag-and-property-classes? true
-        :journal-page? (ldb/journal? page)
+        :block-metadata-ready? block-metadata-ready?
+        :journal-page? (entity/journal? page)
         :on-title-click (fn [e]
                           (cond
                             (gobj/get e "shiftKey")
@@ -312,32 +358,19 @@
        page)]]))
 
 (defn- get-path-page-name
-  [state page-name]
+  [route-match page-name route-block-uuid]
   (or page-name
-      (get-block-uuid-by-block-route-name state)
+      route-block-uuid
       ;; is page name or uuid
-      (get-page-name state)
+      (get-page-name route-match)
       (state/get-current-page)))
 
-(defn get-page-entity
-  [page-name]
-  (cond
-    (uuid? page-name)
-    (db/entity [:block/uuid page-name])
-
-    (common-util/uuid-string? page-name)
-    (db/entity [:block/uuid (uuid page-name)])
-
-    :else
-    (db/get-page page-name)))
-
 (defn- get-sanity-page-name
-  [state page-name]
-  (when-let [path-page-name (get-path-page-name state page-name)]
+  [route-match page-name route-block-uuid]
+  (when-let [path-page-name (get-path-page-name route-match page-name route-block-uuid)]
     (util/page-name-sanity-lc path-page-name)))
 
-(rum/defc lsp-pagebar-slot <
-  rum/static
+(hsx/defc lsp-pagebar-slot
   []
   (when (not config/publishing?)
     (when config/lsp-enabled?
@@ -345,10 +378,10 @@
        (plugins/hook-ui-slot :page-head-actions-slotted nil)
        (plugins/hook-ui-items :pagebar)])))
 
-(rum/defc tabs < rum/static
-  [page opts]
-  (let [class? (ldb/class? page)
-        property? (ldb/property? page)
+(hsx/defc tabs
+  [page opts on-first-table-paint!]
+  (let [class? (entity/class? page)
+        property? (entity/property? page)
         both? (and class? property?)
         default-tab (cond
                       both?
@@ -369,27 +402,27 @@
             (shui/tabs-trigger
              {:value "tag"
               :class "py-1 text-xs"}
-             "Tagged nodes"))
+             (t :class/tagged-nodes)))
           (when property?
             (shui/tabs-trigger
              {:value "property"
               :class "py-1 text-xs"}
-             "Nodes with property"))
+             (t :property/nodes-with-property)))
           (when property?
             (db-page/configure-property page)))])
 
       (when class?
         (shui/tabs-content
          {:value "tag"}
-         (objects/class-objects page opts)))
+         (objects/class-objects page opts on-first-table-paint!)))
       (when property?
         (shui/tabs-content
          {:value "property"}
          (objects/property-related-objects page opts))))]))
 
-(rum/defc sidebar-page-properties
+(hsx/defc sidebar-page-properties
   [config page]
-  (let [[collapsed? set-collapsed!] (rum/use-state (not (ldb/class? page)))]
+  (let [[collapsed? set-collapsed!] (hooks/use-state (not (entity/class? page)))]
     [:div.ls-sidebar-page-properties.flex.flex-col.gap-2.mt-2
      [:div
       (shui/button
@@ -397,580 +430,347 @@
         :size :sm
         :class "px-1 text-muted-foreground"
         :on-click #(set-collapsed! (not collapsed?))}
-       [:span.text-xs (str (if collapsed? "Open" "Hide")) " properties"])]
+       [:span.text-xs (t (if collapsed? :page/open-properties :page/hide-properties))])]
 
      (when-not collapsed?
        [:<>
-        (component-block/db-properties-cp config page {:sidebar-properties? true})
+        (block/db-properties-cp config page {:sidebar-properties? true})
         [:hr.my-4]])]))
 
+(defn- defer-class-page-below-fold?
+  "Tags/class objects are the first paint. Children trees and linked
+  refs must not share that snapshot batch."
+  [page {:keys [sidebar? tag-dialog?]}]
+  (boolean
+   (and (entity/class? page)
+        (not sidebar?)
+        (not tag-dialog?))))
+
+(def ^:private class-page-below-fold-delay-ms 800)
+
+(defn- use-below-fold-ready
+  "A class page shows its body once the objects table reports its first
+  window. That window's view-data has answered by then, so the body's
+  snapshot requests queue behind it. The timer only caps the wait for a
+  table that never reports. The release callback keeps its identity, so
+  the memoized tabs do not re-render when the body is released."
+  [defer?]
+  (let [[released? set-released!] (hooks/use-state false)
+        ready? (or (not defer?) released?)
+        release! (hooks/use-callback #(set-released! true) [])]
+    (hooks/use-effect!
+     (fn []
+       (when-not ready?
+         (let [timeout-id (js/setTimeout release! class-page-below-fold-delay-ms)]
+           #(js/clearTimeout timeout-id))))
+     [ready?])
+    [ready? release!]))
+
+(defn- maybe-after-first-paint
+  [ready? content]
+  (when ready? content))
+
+(defn- page-inner-key
+  "React key for the page inner wrap, which owns the child block tree."
+  [page]
+  (str (:block/uuid page)))
+
+(defn- page-references-key
+  [page]
+  (str (:block/uuid page) "-refs"))
+
 ;; A page is just a logical block
-(rum/defcs ^:large-vars/cleanup-todo page-inner < rum/reactive db-mixins/query mixins/container-id
-  (rum/local nil   ::current-page)
-  [state {:keys [repo page preview? sidebar? tag-dialog? linked-refs? unlinked-refs? config journals?] :as option}]
-  (let [current-repo (state/sub :git/current-repo)
-        page (or page (some-> (:db/id option) db/entity))
+(hsx/defc ^:large-vars/cleanup-todo page-inner
+  [{:keys [repo page preview? sidebar? tag-dialog? linked-refs? unlinked-refs? config journals?] :as option}]
+  (let [current-repo (rfx/use-sub [:git/current-repo])
+        container-key (select-keys option [:id :sidebar? :embed? :custom-query? :query :current-block :table? :block? :db/id :page-name])
+        container-id (or (:container-id option) (state/get-container-id container-key))
+        repo (or repo current-repo)
         config (assoc config
                       :id (str (:block/uuid page)))
-        repo (or repo current-repo)
         block? (some? (:block/page page))
-        class-page? (ldb/class? page)
-        property-page? (ldb/property? page)
+        class-page? (entity/class? page)
+        property-page? (entity/property? page)
         title (:block/title page)
-        journal? (db/journal-page? title)
+        journal? (entity/journal? page)
+        recycle-page? (and (entity/page? page)
+                           (= title common-config/recycle-page-name))
         fmt-journal? (boolean (date/journal-title->int title))
-        today? (and
-                journal?
-                (= title (date/journal-name)))
+        today? (and (entity/journal? page)
+                    (= (:block/journal-day page)
+                       (date/today-journal-day)))
         home? (= :home (state/get-current-route))
-        show-tabs? (and (or class-page? (ldb/property? page)) (not tag-dialog?))]
+        recycled? (ldb/recycled? page)
+        page-display-title (when (entity/page? page)
+                             (route-handler/built-in-page-title (:block/title page)))
+        show-tabs? (and (or class-page? (entity/property? page)) (not tag-dialog?))
+        [body-ready? on-first-table-paint!] (use-below-fold-ready
+                                             (defer-class-page-below-fold? page option))]
     (if page
       (when (or title block?)
-        [:div.flex-1.page.relative.cp__page-inner-wrap
-         (merge (if (seq (:block/tags page))
-                  (let [page-names (map :block/title (:block/tags page))]
-                    (when (seq page-names)
-                      {:data-page-tags (text-util/build-data-value page-names)}))
-                  {})
+        (if recycled?
+          [:div.flex-1.page.relative.cp__page-inner-wrap
+           [:div.relative.grid.gap-4.sm:gap-8.page-inner.mb-16
+            [:div.opacity-75 (t :page/moved-to-recycle)]]]
+          [:div.flex-1.page.relative.cp__page-inner-wrap
+           (merge (if (seq (:block/tags page))
+                    (let [page-names (map :block/title (:block/tags page))]
+                      (when (seq page-names)
+                        {:data-page-tags (text-util/build-data-value page-names)}))
+                    {})
 
-                {:key title
-                 :class (util/classnames [{:is-journals (or journal? fmt-journal?)
-                                           :is-node-page (or class-page? property-page?)}])})
+                  {:key (page-inner-key page)
+                   :class (util/classnames [{:is-journals (or journal? fmt-journal?)
+                                             :is-today-page (and (not home?) (boolean today?))
+                                             :is-node-page (or class-page? property-page?)}])})
 
-         [:div.relative.grid.gap-4.sm:gap-8.page-inner.mb-16
-          (when-not (or block? sidebar?)
-            [:div.flex.flex-row.space-between
-             (when (ldb/page? page)
-               (db-page-title page
+           [:div.relative.grid.gap-4.sm:gap-8.page-inner.mb-16
+            (when-not (or block? sidebar?)
+              [:<>
+               [:div.flex.flex-row.space-between
+                (when (entity/page? page)
+                  (db-page-title page
+                                 {:sidebar? sidebar?
+                                  :journals? journals?
+                                  :container-id container-id
+                                  :display-title page-display-title
+                                  :tag-dialog? tag-dialog?
+                                  :block-metadata-ready?
+                                  (if journals?
+                                    (:journal/render-data-ready? option)
+                                    (:block-metadata-ready? option))}))
+                (lsp-pagebar-slot)]
+               (when (and (entity/page? page)
+                          (not (ldb/library? page)))
+                 (maybe-after-first-paint
+                  body-ready?
+                  (property-component/bidirectional-properties-area page config)))])
+
+            (when (and block? (not sidebar?))
+              (block-breadcrumb/breadcrumb {} repo (:block/uuid page) {:block page}))
+
+            (when (ldb/library? page)
+              (library/add-pages page))
+
+            (when (and sidebar? (entity/page? page))
+              [:div.-mb-8
+               (sidebar-page-properties config page)])
+
+            (when show-tabs?
+              (tabs page {:current-page? option
+                          :sidebar? sidebar?}
+                    on-first-table-paint!))
+
+            (maybe-after-first-paint
+             body-ready?
+             (when (not tag-dialog?)
+               (if recycle-page?
+                 (recycle/recycle-page page {:class "ls-recycle-page-title-compact"})
+                 [:div.ls-page-blocks
+                  {:style {:margin-left (if (util/mobile?) 0 -20)}
+                   :class (when-not (or sidebar? (util/capacitor?)) "mt-4")}
+                  (or (:page-blocks-content option)
+                      (page-blocks-cp
+                       page
+                       (merge option
                               {:sidebar? sidebar?
-                               :journals? journals?
-                               :container-id (:container-id state)
-                               :tag-dialog? tag-dialog?}))
-             (lsp-pagebar-slot)])
+                               :on-page-blocks-rendered (:on-page-blocks-rendered option)
+                               :container-id container-id})))])))]
 
-          (when (and block? (not sidebar?))
-            (component-block/breadcrumb {} repo (:block/uuid page) {}))
+           (maybe-after-first-paint
+            body-ready?
+            (when-not (or preview? recycle-page?)
+              [:div.flex.flex-col.gap-8
+               {:class (when-not (util/mobile?) "ml-1")}
+               (when today?
+                 (today-queries repo page today? sidebar?))
 
-          (when (ldb/library? page)
-            (library/add-pages page))
+               (when today?
+                 (scheduled/scheduled-and-deadlines title))
 
-          (when (and sidebar? (ldb/page? page))
-            [:div.-mb-8
-             (sidebar-page-properties config page)])
+               (when (entity/class? page)
+                 (class-component/class-children page))
 
-          (when show-tabs?
-            (tabs page {:current-page? option :sidebar? sidebar?}))
+              ;; referenced blocks
+               (when (and (not tag-dialog?)
+                          (not linked-refs?))
+                 [:div.fade-in.delay {:key "page-references"}
+                  ^{:key (page-references-key page)}
+                  [reference/references (:block/uuid page) {:sidebar? sidebar?
+                                              :journals? journals?
+                                              :refs-count (:refs-count option)
+                                              :linked-refs-section? true}]])
 
-          (when (not tag-dialog?)
-            [:div.ls-page-blocks
-             {:style {:margin-left (if (util/mobile?) 0 -20)}
-              :class (when-not (or sidebar? (util/capacitor?))
-                       "mt-4")}
-             (page-blocks-cp page (merge option {:sidebar? sidebar?
-                                                 :container-id (:container-id state)}))])]
+               (when-not (or unlinked-refs?
+                             sidebar?
+                             tag-dialog?
+                             home?
+                             class-page? property-page?)
+                 [:div.fade-in.delay {:key "page-unlinked-references"}
+                  (reference/unlinked-references (:block/uuid page) {:sidebar? sidebar?})])]))]))
+      [:div.opacity-75 (t :page/not-found)])))
 
-         (when-not preview?
-           [:div.flex.flex-col.gap-8
-            {:class (when-not (util/mobile?) "ml-1")}
-            (when today?
-              (today-queries repo today? sidebar?))
+(defn- page-resource-key
+  [option]
+  (let [route-page-name (get-page-name option)
+        block-route-name (get-block-route-name option)
+        page-lookup (or (:block/uuid option)
+                        (some-> (:page option) :block/uuid)
+                        (get-sanity-page-name option (:page-name option) nil))]
+    (cond
+      (and route-page-name block-route-name)
+      [:route-block route-page-name block-route-name]
 
-            (when today?
-              (scheduled/scheduled-and-deadlines title))
+      (or (uuid? page-lookup)
+          (and (string? page-lookup) (not (string/blank? page-lookup))))
+      [:page-identity page-lookup]
 
-            (when (and (ldb/page? page) (:logseq.property.class/_extends page))
-              (class-component/class-children page))
+      :else nil)))
 
-            ;; referenced blocks
-            (when-not (or tag-dialog? linked-refs?)
-              [:div.fade-in.delay {:key "page-references"}
-               (rum/with-key
-                 (reference/references page {:sidebar? sidebar?
-                                             :journals? journals?
-                                             :refs-count (:refs-count option)})
-                 (str title "-refs"))])
+(hsx/defc loaded-page
+  [option page]
+  (let [class-page? (entity/class? page)
+        [refs-count-key set-refs-count-key!] (hooks/use-state nil)]
+    (hooks/use-effect!
+     (fn []
+       (let [delay-ms (if class-page? class-page-below-fold-delay-ms 0)
+             timeout-id (js/setTimeout
+                         #(set-refs-count-key! [:block-ref-count (:block/uuid page)])
+                         delay-ms)]
+         #(js/clearTimeout timeout-id)))
+     [class-page?])
+    (let [refs-count (:value (db-hooks/use-resource-snapshot refs-count-key))]
+      (page-inner (assoc option :page page :refs-count refs-count)))))
 
-            (when-not (or unlinked-refs?
-                          sidebar?
-                          tag-dialog?
-                          home?
-                          class-page? property-page?)
-              [:div.fade-in.delay {:key "page-unlinked-references"}
-               (reference/unlinked-references page {:sidebar? sidebar?})])])])
-      [:div.opacity-75 "Page not found"])))
+(defn- ready-value
+  [{:keys [status value error]}]
+  (case status
+    :ready value
+    (:loading :missing) nil
+    :error (throw error)))
 
-(rum/defcs page-aux < rum/reactive
-  {:init (fn [state]
-           (let [page* (first (:rum/args state))
-                 page-name (:page-name page*)
-                 page-id-uuid-or-name (or (:db/id page*) (:block/uuid page*)
-                                          (get-sanity-page-name state page-name))
-                 option (last (:rum/args state))
-                 preview-or-sidebar? (or (:preview? option) (:sidebar? option))
-                 page-uuid? (when page-name (util/uuid-string? page-name))
-                 *loading? (atom true)
-                 page (db/get-page page-id-uuid-or-name)
-                 *page (atom page)
-                 *refs-count (atom nil)
-                 repo (state/get-current-repo)]
-             (when (:block.temp/load-status page) (reset! *loading? false))
-             (p/let [page-block (db-async/<get-block repo page-id-uuid-or-name)
-                     page-id (:db/id page-block)
-                     refs-count (when-not (or (ldb/class? page-block) (ldb/property? page-block))
-                                  (db-async/<get-block-refs-count repo page-id))]
-               (reset! *loading? false)
-               (reset! *page (db/entity (:db/id page-block)))
-               (reset! *refs-count refs-count)
-               (when page-block
-                 (when-not (or preview-or-sidebar? (:tag-dialog? option))
-                   (if-let [page-uuid (and (not (:db/id page*))
-                                           page-name
-                                           (not page-uuid?)
-                                           (:block/uuid page-block))]
-                     (route-handler/redirect-to-page! (str page-uuid) {:push false})
-                     (route-handler/update-page-title-and-label! (state/get-route-match))))))
-             (assoc state
-                    ::loading? *loading?
-                    ::*page *page
-                    ::*refs-count *refs-count)))
-   :will-unmount (fn [state]
-                   (state/set-state! :editor/virtualized-scroll-fn nil)
-                   state)}
-  [state option]
-  (let [loading? (rum/react (::loading? state))
-        page (rum/react (::*page state))
-        refs-count (rum/react (::*refs-count state))]
-    (when (and page (not loading?))
-      (page-inner (assoc option
-                         :page page
-                         :refs-count refs-count)))))
+(defn- page-cp-option
+  [option]
+  (assoc option :page-name (or (:page-name option)
+                               (get-page-name option))))
 
-(rum/defcs page-cp
-  [state option]
-  (let [page-name (or (:page-name option) (get-page-name state))]
-    (rum/with-key
-      (page-aux (assoc option :page-name page-name))
-      (str
-       (state/get-current-repo)
+(defn- page-component-key
+  "React key for the page tree. Prefer a stable entity id over the route title."
+  [option paint]
+  (str (state/get-current-repo)
        "-"
-       (or (:db/id option) page-name)))))
+       (or (:block/uuid option)
+           (:db/id option)
+           (get-in paint [:page :block/uuid])
+           (:page-name option))))
 
-(rum/defc page-container
+(defn use-page-paint
+  "Everything a page needs before its first paint: the resolved page uuid,
+   the page itself and, for a zoomed block, its breadcrumb ancestors.
+   Loading them inside the page tree painted the body first and remounted
+   the breadcrumb once its data arrived. A nil option reads as :empty so the
+   router can gate every route through the same hooks."
+  [option]
+  (let [resource-key (some-> option page-cp-option page-resource-key)
+        identity-snapshot (db-hooks/use-resource-snapshot resource-key)
+        page-uuid (ready-value identity-snapshot)
+        page-snapshot (db-hooks/use-block-projection-snapshot page-uuid render-stable-page)
+        page (ready-value page-snapshot)
+        breadcrumb-key (when (:block/page page)
+                         [:block-breadcrumb page-uuid 16])
+        breadcrumb-snapshot (db-hooks/use-resource-snapshot breadcrumb-key)
+        breadcrumb-data (ready-value breadcrumb-snapshot)]
+    (cond
+      (nil? resource-key)
+      {:status :empty}
+
+      (some #(= :loading (:status %))
+            [identity-snapshot page-snapshot breadcrumb-snapshot])
+      {:status :loading}
+
+      :else
+      {:status :ready
+       :page (cond-> page
+               breadcrumb-key
+               (assoc :block.temp/breadcrumb
+                      (breadcrumb-model/resource-ancestors breadcrumb-data)
+                      :block.temp/breadcrumb-ref-titles
+                      (:ref-titles breadcrumb-data)))})))
+
+(hsx/defc page-aux
+  [option {:keys [status page]}]
+  (case status
+    (:empty :loading) nil
+    :ready (if page
+             (loaded-page option page)
+             [:div.opacity-75 (t :page/not-found)])))
+
+(hsx/defc page-cp
+  [option]
+  (let [option (page-cp-option option)
+        paint (use-page-paint option)]
+    ^{:key (page-component-key option paint)}
+    [page-aux option paint]))
+
+(hsx/defc page-container
   [page-m option]
   (page-cp (merge option page-m)))
 
-(defonce layout (atom [js/window.innerWidth js/window.innerHeight]))
-
-;; scrollHeight
-(rum/defcs graph-filter-section < (rum/local false ::open?)
-  [state title content {:keys [search-filters]}]
-  (let [open? (get state ::open?)]
-    (when (and (seq search-filters) (not @open?))
-      (reset! open? true))
-    [:li.relative
-     [:div
-      [:button.w-full.px-4.py-2.text-left.focus:outline-none {:on-click #(swap! open? not)}
-       [:div.flex.items-center.justify-between
-        title
-        (if @open? (svg/caret-down) (svg/caret-right))]]
-      (content open?)]]))
-
-(rum/defc filter-expand-area
-  [open? content]
-  [:div.relative.overflow-hidden.transition-all.max-h-0.duration-700
-   {:style {:max-height (if @open? 400 0)}}
-   content])
-
-(defonce *n-hops (atom nil))
-(defonce *focus-nodes (atom []))
-(defonce *graph-reset? (atom false))
-(defonce *graph-forcereset? (atom false))
-(defonce *journal? (atom nil))
-(defonce *orphan-pages? (atom true))
-(defonce *builtin-pages? (atom nil))
-(defonce *excluded-pages? (atom true))
-(defonce *show-journals-in-page-graph? (atom nil))
-(defonce *created-at-filter (atom nil))
-(defonce *link-dist (atom 70))
-(defonce *charge-strength (atom -600))
-(defonce *charge-range (atom 600))
-
-(rum/defcs simulation-switch < rum/reactive
-  [state]
-  (let [*simulation-paused? pixi/*simulation-paused?]
-    [:div.flex.flex-col.mb-2
-     [:p {:title "Pause simulation"}
-      "Pause simulation"]
-     (ui/toggle
-      (rum/react *simulation-paused?)
-      (fn []
-        (let [paused? @*simulation-paused?]
-          (if paused?
-            (pixi/resume-simulation!)
-            (pixi/stop-simulation!))))
-      true)]))
-
-(rum/defc ^:large-vars/cleanup-todo graph-filters < rum/reactive
-  [graph settings forcesettings n-hops]
-  (let [{:keys [journal? orphan-pages? builtin-pages? excluded-pages?]
-         :or {orphan-pages? true}} settings
-        {:keys [link-dist charge-strength charge-range]} forcesettings
-        journal?' (rum/react *journal?)
-        orphan-pages?' (rum/react *orphan-pages?)
-        builtin-pages?' (rum/react *builtin-pages?)
-        excluded-pages?' (rum/react *excluded-pages?)
-        link-dist'  (rum/react *link-dist)
-        charge-strength'  (rum/react *charge-strength)
-        charge-range'  (rum/react *charge-range)
-        journal? (if (nil? journal?') journal? journal?')
-        orphan-pages? (if (nil? orphan-pages?') orphan-pages? orphan-pages?')
-        builtin-pages? (if (nil? builtin-pages?') builtin-pages? builtin-pages?')
-        excluded-pages? (if (nil? excluded-pages?') excluded-pages? excluded-pages?')
-        created-at-filter (or (rum/react *created-at-filter) (:created-at-filter settings))
-        link-dist (if (nil? link-dist') link-dist link-dist')
-        charge-strength (if (nil? charge-strength') charge-strength charge-strength')
-        charge-range (if (nil? charge-range') charge-range charge-range')
-        set-setting! (fn [key value]
-                       (let [new-settings (assoc settings key value)]
-                         (config-handler/set-config! :graph/settings new-settings)))
-        set-forcesetting! (fn [key value]
-                            (let [new-forcesettings (assoc forcesettings key value)]
-                              (config-handler/set-config! :graph/forcesettings new-forcesettings)))
-        search-graph-filters (state/sub :search/graph-filters)
-        focus-nodes (rum/react *focus-nodes)]
-    [:div.absolute.top-4.right-4.graph-filters
-     [:div.flex.flex-col
-      [:div.shadow-xl.rounded-sm
-       [:ul
-        (graph-filter-section
-         [:span.font-medium "Nodes"]
-         (fn [open?]
-           (filter-expand-area
-            open?
-            [:div
-             [:p.text-sm.opacity-70.px-4
-              (let [c1 (count (:nodes graph))
-                    s1 (if (> c1 1) "s" "")
-                      ;; c2 (count (:links graph))
-                      ;; s2 (if (> c2 1) "s" "")
-                    ]
-                  ;; (util/format "%d page%s, %d link%s" c1 s1 c2 s2)
-                (util/format "%d page%s" c1 s1))]
-             [:div.p-6
-                ;; [:div.flex.items-center.justify-between.mb-2
-                ;;  [:span "Layout"]
-                ;;  (ui/select
-                ;;    (mapv
-                ;;     (fn [item]
-                ;;       (if (= (:label item) layout)
-                ;;         (assoc item :selected "selected")
-                ;;         item))
-                ;;     [{:label "gForce"}
-                ;;      {:label "dagre"}])
-                ;;    (fn [_e value]
-                ;;      (set-setting! :layout value))
-                ;;    {:class "graph-layout"})]
-              [:div.flex.items-center.justify-between.mb-2
-               [:span (t :settings-page/enable-journals)]
-                 ;; FIXME: why it's not aligned well?
-               [:div.mt-1
-                (ui/toggle journal?
-                           (fn []
-                             (let [value (not journal?)]
-                               (reset! *journal? value)
-                               (set-setting! :journal? value)))
-                           true)]]
-              [:div.flex.items-center.justify-between.mb-2
-               [:span "Orphan pages"]
-               [:div.mt-1
-                (ui/toggle orphan-pages?
-                           (fn []
-                             (let [value (not orphan-pages?)]
-                               (reset! *orphan-pages? value)
-                               (set-setting! :orphan-pages? value)))
-                           true)]]
-              [:div.flex.items-center.justify-between.mb-2
-               [:span "Built-in pages"]
-               [:div.mt-1
-                (ui/toggle builtin-pages?
-                           (fn []
-                             (let [value (not builtin-pages?)]
-                               (reset! *builtin-pages? value)
-                               (set-setting! :builtin-pages? value)))
-                           true)]]
-              [:div.flex.items-center.justify-between.mb-2
-               [:span "Excluded pages"]
-               [:div.mt-1
-                (ui/toggle excluded-pages?
-                           (fn []
-                             (let [value (not excluded-pages?)]
-                               (reset! *excluded-pages? value)
-                               (set-setting! :excluded-pages? value)))
-                           true)]]
-
-              [:div.flex.flex-col.mb-2
-               [:p "Created before"]
-               (when created-at-filter
-                 [:div (.toDateString (js/Date. (+ created-at-filter (get-in graph [:all-pages :created-at-min]))))])
-
-               (ui/tooltip
-                   ;; Slider keeps track off the range from min created-at to max created-at
-                   ;; because there were bugs with setting min and max directly
-                (ui/slider created-at-filter
-                           {:min 0
-                            :max (- (get-in graph [:all-pages :created-at-max])
-                                    (get-in graph [:all-pages :created-at-min]))
-                            :on-change #(do
-                                          (reset! *created-at-filter (int %))
-                                          (set-setting! :created-at-filter (int %)))})
-                [:div.px-1 (str (js/Date. (+ created-at-filter (get-in graph [:all-pages :created-at-min]))))])]
-
-              (when (seq focus-nodes)
-                [:div.flex.flex-col.mb-2
-                 [:p {:title "N hops from selected nodes"}
-                  "N hops from selected nodes"]
-                 (ui/tooltip
-                  (ui/slider (or n-hops 10)
-                             {:min 1
-                              :max 10
-                              :on-change #(reset! *n-hops (int %))})
-                  [:div n-hops])])
-
-              [:a.opacity-70.opacity-100 {:on-click (fn []
-                                                      (swap! *graph-reset? not)
-                                                      (reset! *focus-nodes [])
-                                                      (reset! *n-hops nil)
-                                                      (reset! *created-at-filter nil)
-                                                      (set-setting! :created-at-filter nil)
-                                                      (state/clear-search-filters!))}
-               "Reset Graph"]]]))
-         {})
-        (graph-filter-section
-         [:span.font-medium "Search"]
-         (fn [open?]
-           (filter-expand-area
-            open?
-            [:div.p-6
-             (if (seq search-graph-filters)
-               [:div
-                (for [q search-graph-filters]
-                  [:div.flex.flex-row.justify-between.items-center.mb-2
-                   [:span.font-medium q]
-                   [:a.search-filter-close.opacity-70.opacity-100 {:on-click #(state/remove-search-filter! q)}
-                    svg/close]])
-
-                [:a.opacity-70.opacity-100 {:on-click state/clear-search-filters!}
-                 "Clear All"]]
-               [:a.opacity-70.opacity-100 {:on-click #(route-handler/go-to-search! :graph)}
-                "Click to search"])]))
-         {:search-filters search-graph-filters})
-        (graph-filter-section
-         [:span.font-medium "Forces"]
-         (fn [open?]
-           (filter-expand-area
-            open?
-            [:div
-             [:p.text-sm.opacity-70.px-4
-              (let [c2 (count (:links graph))
-                    s2 (if (> c2 1) "s" "")]
-                (util/format "%d link%s" c2 s2))]
-             [:div.p-6
-              (simulation-switch)
-
-              [:div.flex.flex-col.mb-2
-               [:p {:title "Link Distance"}
-                "Link Distance"]
-               (ui/tooltip
-                (ui/slider (/ link-dist 10)
-                           {:min 1                                  ;; 10
-                            :max 18                                 ;; 180
-                            :on-change #(let [value (int %)]
-                                          (reset! *link-dist (* value 10))
-                                          (set-forcesetting! :link-dist (* value 10)))})
-                [:div link-dist])]
-
-              [:div.flex.flex-col.mb-2
-               [:p {:title "Charge Strength"}
-                "Charge Strength"]
-               (ui/tooltip
-                (ui/slider (/ charge-strength 100)
-                           {:min -10                                ;;-1000
-                            :max 10                                 ;;1000
-                            :on-change #(let [value (int %)]
-                                          (reset! *charge-strength (* value 100))
-                                          (set-forcesetting! :charge-strength (* value 100)))})
-                [:div charge-strength])]
-
-              [:div.flex.flex-col.mb-2
-               [:p {:title "Charge Range"}
-                "Charge Range"]
-               (ui/tooltip
-                (ui/slider (/ charge-range 100)
-                           {:min 5                                  ;;500
-                            :max 40                                 ;;4000
-                            :on-change #(let [value (int %)]
-                                          (reset! *charge-range (* value 100))
-                                          (set-forcesetting! :charge-range (* value 100)))})
-                [:div charge-range])]
-
-              [:a
-               {:on-click (fn []
-                            (swap! *graph-forcereset? not)
-                            (reset! *link-dist 70)
-                            (reset! *charge-strength -600)
-                            (reset! *charge-range 600))}
-               "Reset Forces"]]]))
-         {})
-        (graph-filter-section
-         [:span.font-medium "Export"]
-         (fn [open?]
-           (filter-expand-area
-            open?
-            (when-let [canvas (js/document.querySelector "#global-graph canvas")]
-              [:div.p-6
-                 ;; We'll get an empty image if we don't wrap this in a requestAnimationFrame
-               [:div [:a {:on-click #(.requestAnimationFrame js/window (fn [] (utils/canvasToImage canvas "graph" "png")))} "as PNG"]]])))
-         {:search-filters search-graph-filters})]]]]))
-
-(defonce last-node-position (atom nil))
-(defn- graph-register-handlers
-  [graph focus-nodes n-hops dark?]
-  (.on graph "nodeClick"
-       (fn [event node]
-         (let [x (.-x event)
-               y (.-y event)
-               drag? (not (let [[last-node last-x last-y] @last-node-position
-                                threshold 5]
-                            (and (= node last-node)
-                                 (<= (abs (- x last-x)) threshold)
-                                 (<= (abs (- y last-y)) threshold))))]
-           (graph/on-click-handler graph node event focus-nodes n-hops drag? dark?))))
-  (.on graph "nodeMousedown"
-       (fn [event node]
-         (reset! last-node-position [node (.-x event) (.-y event)]))))
-
-(rum/defc global-graph-inner < rum/reactive
-  [graph settings forcesettings theme]
-  (let [[width height] (rum/react layout)
-        dark? (= theme "dark")
-        n-hops (rum/react *n-hops)
-        link-dist (rum/react *link-dist)
-        charge-strength (rum/react *charge-strength)
-        charge-range (rum/react *charge-range)
-        reset? (rum/react *graph-reset?)
-        forcereset? (rum/react *graph-forcereset?)
-        focus-nodes (when n-hops (rum/react *focus-nodes))
-        graph (if (and (integer? n-hops)
-                       (seq focus-nodes)
-                       (not (:orphan-pages? settings)))
-                (graph-handler/n-hops graph focus-nodes n-hops)
-                graph)]
-    [:div.relative#global-graph
-     (graph/graph-2d {:nodes (:nodes graph)
-                      :links (:links graph)
-                      :width (- width 24)
-                      :height (- height 48)
-                      :dark? dark?
-                      :link-dist link-dist
-                      :charge-strength charge-strength
-                      :charge-range charge-range
-                      :register-handlers-fn
-                      (fn [graph]
-                        (graph-register-handlers graph *focus-nodes *n-hops dark?))
-                      :reset? reset?
-                      :forcereset? forcereset?})
-     (graph-filters graph settings forcesettings n-hops)]))
-
-(defn- filter-graph-nodes
-  [nodes filters]
-  (if (seq filters)
-    (let [filter-patterns (map #(re-pattern (str "(?i)" (util/regex-escape %))) filters)]
-      (filter (fn [node] (some #(re-find % (:label node)) filter-patterns)) nodes))
-    nodes))
-
-(rum/defc graph-aux
-  [settings forcesettings theme search-graph-filters]
-  (let [[graph set-graph!] (hooks/use-state nil)]
-    (hooks/use-effect!
-     (fn []
-       (p/let [result (state/<invoke-db-worker :thread-api/build-graph (state/get-current-repo)
-                                               (assoc settings
-                                                      :type :global
-                                                      :theme theme))]
-         (set-graph! result)))
-     [theme settings])
-    (when graph
-      (let [graph' (update graph :nodes #(filter-graph-nodes % search-graph-filters))]
-        (global-graph-inner graph' settings forcesettings theme)))))
-
-(rum/defcs global-graph < rum/reactive
-  (mixins/event-mixin
-   (fn [state]
-     (mixins/listen state js/window "resize"
-                    (fn [_e]
-                      (reset! layout [js/window.innerWidth js/window.innerHeight])))))
-  {:will-unmount (fn [state]
-                   (reset! *n-hops nil)
-                   (reset! *focus-nodes [])
-                   (state/set-search-mode! :global)
-                   state)}
-  [state]
-  (let [settings (state/graph-settings)
-        forcesettings (state/graph-forcesettings)
-        theme (state/sub :ui/theme)
-        ;; Needed for query to retrigger after reset
-        _reset? (rum/react *graph-reset?)
-        search-graph-filters (state/sub :search/graph-filters)]
-    (graph-aux settings forcesettings theme search-graph-filters)))
-
-(rum/defc page-graph-inner < rum/reactive
+(hsx/defc page-graph-inner
   [_page graph dark?]
-  (let [show-journals-in-page-graph? (rum/react *show-journals-in-page-graph?)]
-    [:div.sidebar-item.flex-col
-     [:div.flex.items-center.justify-between.mb-0
-      [:span (t :right-side-bar/show-journals)]
-      [:div.mt-1
-       (ui/toggle show-journals-in-page-graph? ;my-val;
-                  (fn []
-                    (let [value (not show-journals-in-page-graph?)]
-                      (reset! *show-journals-in-page-graph? value)))
-                  true)]]
+  [:div.page-graph-panel.flex.flex-col.w-full
+   {:style {:height "min(72vh, 860px)"
+            :min-height 560}}
+   (graph/graph-2d {:nodes (:nodes graph)
+                    :links (:links graph)
+                    :dark? dark?
+                    :view-mode :page
+                    :show-arrows? true
+                    :show-edge-labels? true
+                    :aria-label (t :graph/canvas-label)
+                    :on-node-activate graph-actions/activate-node!
+                    :on-node-preview graph-actions/preview-node!})])
 
-     (graph/graph-2d {:nodes (:nodes graph)
-                      :links (:links graph)
-                      :width 600
-                      :height 600
-                      :dark? dark?
-                      :register-handlers-fn
-                      (fn [graph]
-                        (graph-register-handlers graph (atom nil) (atom nil) dark?))})]))
-
-(rum/defc page-graph-aux
+(hsx/defc page-graph-aux
   [page opts]
-  (let [[graph set-graph!] (hooks/use-state nil)
-        dark? (= (:theme opts) "dark")]
+  (let [[graph set-graph!] (hooks/use-state {:nodes [] :links []})
+        dark? (contains? #{"dark" :dark} (:theme opts))]
     (hooks/use-effect!
      (fn []
        (p/let [result (state/<invoke-db-worker :thread-api/build-graph (state/get-current-repo) opts)]
          (set-graph! result)))
      [opts])
-    (when (seq (:nodes graph))
-      (page-graph-inner page graph dark?))))
+    (page-graph-inner page graph dark?)))
 
-(rum/defc page-graph < db-mixins/query rum/reactive
+(hsx/defc page-graph
   []
-  (let [current-page (or
-                      (and (= :page (state/sub [:route-match :data :name]))
-                           (state/sub [:route-match :path-params :name]))
-                      (date/today))
-        theme (:ui/theme @state/state)
-        show-journals-in-page-graph (rum/react *show-journals-in-page-graph?)
-        page-entity (db/get-page current-page)]
+  (let [route-name (rfx/use-sub [:route-match :data :name])
+        route-path-name (rfx/use-sub [:route-match :path-params :name])
+        theme (rfx/use-sub [:ui/theme])
+        route-page (and (= :page route-name)
+                        route-path-name)
+        [current-page set-current-page!] (hooks/use-state route-page)
+        [page-entity set-page-entity!] (hooks/use-state nil)]
+    (hooks/use-effect!
+     (fn []
+       (if route-page
+         (set-current-page! route-page)
+         (p/let [today-title (db-async/<get-today-journal-title (state/get-current-repo))]
+           (set-current-page! today-title)))
+       nil)
+     [route-page])
+    (hooks/use-effect!
+     (fn []
+       (when current-page
+         (p/let [page (db-async/<get-block (state/get-current-repo) current-page {:children? false})]
+           (set-page-entity! page)))
+       nil)
+     [current-page])
     (page-graph-aux current-page
-                    {:type (if (ldb/page? page-entity) :page :block)
+                    {:type (if (entity/page? page-entity) :page :block)
                      :block/uuid (:block/uuid page-entity)
                      :theme theme
-                     :show-journals? show-journals-in-page-graph})))
+                     :show-journal? false})))
 
 (defn batch-delete-dialog
   [pages refresh-fn]
@@ -982,24 +782,24 @@
         (ui/icon "alert-triangle")]]
       [:div.mt-3.text-center.sm:mt-0.sm:ml-4.sm:text-left
        [:h3#modal-headline.text-lg.leading-6.font-medium
-        (t :page/delete-confirmation)]]]
+        (t :page.delete/batch-confirm-title)]]]
 
-     [:ol.p-2.pt-4
+     [:ol.p-2.pt-4.max-h-80.overflow-y-auto
       (for [page-item pages]
         [:li
          [:a {:href (rfe/href :page {:name (:block/uuid page-item)})}
-          (component-block/page-cp {} page-item)]])]
+          (block/page-cp {} page-item)]])]
 
-     [:p.px-2.opacity-50 [:small (str "Total: " (count pages))]]
+     [:p.px-2.opacity-50 [:small (t :page.delete/total (count pages))]]
 
      [:div.pt-6.flex.justify-end.gap-4
       (ui/button
-       (t :cancel)
+       (t :ui/cancel)
        :variant :outline
        :on-click close)
 
       (ui/button
-       (t :yes)
+       (t :ui/yes)
        :on-click (fn []
                    (close)
                    (let [failed-pages (atom [])]
@@ -1010,7 +810,7 @@
                                                                        (swap! failed-pages conj (:block/name page)))}))
                                            pages))]
                        (if (seq @failed-pages)
-                         (notification/show! (t :all-pages/failed-to-delete-pages (string/join ", " (map pr-str @failed-pages)))
+                         (notification/show! (t :page.delete/warning (string/join ", " (map pr-str @failed-pages)))
                                              :warning false)
-                         (notification/show! (t :tips/all-done) :success))))
+                         (notification/show! (t :ui/all-done) :success))))
                    (js/setTimeout #(refresh-fn) 200)))]]))

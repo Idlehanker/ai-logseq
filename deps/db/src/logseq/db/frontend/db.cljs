@@ -21,7 +21,7 @@
                   (:db/ident property-entity))))
 
 (defn private-built-in-page?
-  "Private built-in pages should not be navigable or searchable by users. Later it
+  "Private built-in pages should not be navigable, searchable or editable by users. Later it
    could be useful to use this for the All Pages view"
   [page]
   (cond (entity-util/property? page)
@@ -29,7 +29,7 @@
         (or (entity-util/class? page) (entity-util/internal-page? page))
         false
         ;; Default to true for closed value and future internal types.
-        ;; Other types like whiteboard are not considered because they aren't built-in
+        ;; Other types are not considered because they aren't built-in
         :else
         true))
 

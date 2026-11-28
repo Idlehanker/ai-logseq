@@ -6,6 +6,11 @@
 
 (defonce subtle (.. js/crypto -subtle))
 
+(defn- expected-crypto-operation-error?
+  [e]
+  (= "OperationError" (or (some-> e .-name)
+                          (some-> e ex-cause .-name))))
+
 (defn <export-aes-key
   [aes-key]
   (assert (instance? js/CryptoKey aes-key))
@@ -41,14 +46,6 @@
   (assert (instance? js/CryptoKey private-key))
   (p/let [exported (.exportKey subtle "pkcs8" private-key)]
     (js/Uint8Array. exported)))
-
-(defn <import-private-key
-  [exported-private-key]
-  (assert (instance? js/Uint8Array exported-private-key))
-  (.importKey subtle "pkcs8" exported-private-key
-              #js {:name "RSA-OAEP" :hash "SHA-256"}
-              true
-              #js ["decrypt"]))
 
 (comment
   (->
@@ -156,8 +153,13 @@
                                    #js ["decrypt"])]
      private-key)
    (p/catch (fn [e]
-              (log/error "decrypt-private-key" e)
-              (ex-info "decrypt-private-key" {} e)))))
+              (let [invalid-password? (expected-crypto-operation-error? e)]
+                (when-not invalid-password?
+                  (log/error "decrypt-private-key" e))
+                (ex-info "decrypt-private-key"
+                         (cond-> {}
+                           invalid-password? (assoc :invalid-password? true))
+                         e))))))
 
 (defn <encrypt-aes-key
   "Encrypts an AES key with a public key."
@@ -175,21 +177,18 @@
   "Decrypts an AES key with a private key."
   [private-key encrypted-aes-key-data]
   (assert (and (instance? js/CryptoKey private-key)
-               (instance? js/Uint8Array encrypted-aes-key-data)))
+               (instance? js/Uint8Array encrypted-aes-key-data))
+          [private-key encrypted-aes-key-data])
   (->
    (p/let [encrypted-aes-key (js/Uint8Array. encrypted-aes-key-data)
            decrypted-key-data (.decrypt subtle
                                         #js {:name "RSA-OAEP"}
                                         private-key
                                         encrypted-aes-key)]
-     (.importKey subtle
-                 "raw"
-                 decrypted-key-data
-                 "AES-GCM"
-                 true
-                 #js ["encrypt" "decrypt"]))
+     (<import-aes-key (js/Uint8Array. decrypted-key-data)))
    (p/catch (fn [e]
-              (log/error "decrypt-aes-key" e)
+              (when-not (expected-crypto-operation-error? e)
+                (log/error "decrypt-aes-key failed" e))
               (ex-info "decrypt-aes-key" {} e)))))
 
 (defn <encrypt-uint8array
@@ -254,49 +253,6 @@
   (when (and (vector? maybe-encrypted-package)
              (<= 2 (count maybe-encrypted-package)))
     (<decrypt-text aes-key maybe-encrypted-package)))
-
-(defn <encrypt-map
-  [aes-key encrypt-attr-set m]
-  (assert (map? m))
-  (reduce
-   (fn [map-p encrypt-attr]
-     (p/let [m map-p]
-       (if-let [v (get m encrypt-attr)]
-         (p/let [v' (p/chain (<encrypt-text aes-key v) ldb/write-transit-str)]
-           (assoc m encrypt-attr v'))
-         m)))
-   (p/promise m) encrypt-attr-set))
-
-(defn <encrypt-av-coll
-  "see also `rtc-schema/av-schema`"
-  [aes-key encrypt-attr-set av-coll]
-  (p/all
-   (mapv
-    (fn [[a v & others]]
-      (p/let [v' (if (and (contains? encrypt-attr-set a)
-                          (string? v))
-                   (p/chain (<encrypt-text aes-key v) ldb/write-transit-str)
-                   v)]
-        (apply conj [a v'] others)))
-    av-coll)))
-
-(defn <decrypt-map
-  [aes-key encrypt-attr-set m]
-  (assert (map? m))
-  (reduce
-   (fn [map-p encrypt-attr]
-     (p/let [m map-p]
-       (if-let [v (get m encrypt-attr)]
-         (if (string? v)
-           (->
-            (p/let [v' (<decrypt-text-if-encrypted aes-key (ldb/read-transit-str v))]
-              (if v'
-                (assoc m encrypt-attr v')
-                m))
-            (p/catch (fn [e] (ex-info "decrypt map" {:m m :decrypt-attr encrypt-attr} e))))
-           m)
-         m)))
-   (p/promise m) encrypt-attr-set))
 
 (defn <encrypt-text-by-text-password
   [text-password text]

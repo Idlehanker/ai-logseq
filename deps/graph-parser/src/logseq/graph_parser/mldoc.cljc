@@ -10,6 +10,7 @@
                :default [lambdaisland.glogi :as log])
             [cljs-bean.core :as bean]
             [clojure.string :as string]
+            [clojure.walk :as walk]
             [goog.object :as gobj]
             [logseq.common.config :as common-config]
             [logseq.common.util :as common-util]
@@ -120,6 +121,210 @@
                [block pos-meta])
              [block pos-meta])) ast)))
 
+(def ^:private inline-ast-types
+  #{"Plain" "Spaces" "Link" "Nested_link" "Target" "Subscript" "Superscript"
+    "Footnote_Reference" "Cookie" "Latex_Fragment" "Macro" "Entity" "Timestamp"
+    "Radio_Target" "Export_Snippet" "Inline_Source_Block" "Email" "Inline_Hiccup"
+    "Inline_Html" "Emphasis" "Verbatim" "Code" "Break_Line" "Hard_Break_Line"})
+
+(defn- inline-coll?
+  [x]
+  (and (vector? x)
+       (seq x)
+       (every? #(and (vector? %)
+                     (string? (first %))
+                     (contains? inline-ast-types (first %)))
+               x)))
+
+(defn- inline-ast->source
+  ;; Only reconstructs the source text for the node types that appear when
+  ;; mldoc splits a macro containing ^{}/{_{}. Nested rich-inline types
+  ;; (Emphasis, Code, etc.) inside a Superscript/Subscript will produce nil,
+  ;; which (apply str ...) silently drops. This is intentional: the function
+  ;; is only called during macro-recovery, not for general rendering.
+  [[typ content]]
+  (case typ
+    "Plain" content
+    "Spaces" content
+    "Link" (:full_text content)
+    ;; Nested_link content already includes the outer page-reference brackets.
+    "Nested_link" (:content content)
+    "Superscript" (str "^{" (apply str (map inline-ast->source content)) "}")
+    "Subscript" (str "_{" (apply str (map inline-ast->source content)) "}")
+    nil))
+
+(defn- starts-with-at?
+  [s prefix idx]
+  (let [end (+ idx (count prefix))]
+    (and (<= end (count s))
+         (= prefix (subs s idx end)))))
+
+(defn- unclosed-script-markup?
+  [s]
+  (loop [idx 0
+         depth 0]
+    (if (< idx (count s))
+      (cond
+        (or (starts-with-at? s "^{" idx)
+            (starts-with-at? s "_{" idx))
+        (recur (+ idx 2) (inc depth))
+
+        (and (pos? depth) (= \} (nth s idx)))
+        (recur (inc idx) (dec depth))
+
+        :else
+        (recur (inc idx) depth))
+      (pos? depth))))
+
+(defn- split-macro-arguments
+  [s]
+  (if (string/blank? s)
+    []
+    (loop [idx 0
+           start 0
+           page-ref-depth 0
+           script-depth 0
+           quoted? false
+           escaped? false
+           result []]
+      (if (< idx (count s))
+        (let [c (nth s idx)]
+          (cond
+            escaped?
+            (recur (inc idx) start page-ref-depth script-depth quoted? false result)
+
+            (= \\ c)
+            (recur (inc idx) start page-ref-depth script-depth quoted? true result)
+
+            (= \" c)
+            (recur (inc idx) start page-ref-depth script-depth (not quoted?) false result)
+
+            quoted?
+            (recur (inc idx) start page-ref-depth script-depth quoted? false result)
+
+            (starts-with-at? s "[[" idx)
+            (recur (+ idx 2) start (inc page-ref-depth) script-depth quoted? false result)
+
+            (and (pos? page-ref-depth) (starts-with-at? s "]]" idx))
+            (recur (+ idx 2) start (dec page-ref-depth) script-depth quoted? false result)
+
+            (or (starts-with-at? s "^{" idx)
+                (starts-with-at? s "_{" idx))
+            (recur (+ idx 2) start page-ref-depth (inc script-depth) quoted? false result)
+
+            (and (pos? script-depth) (= \} c))
+            (recur (inc idx) start page-ref-depth (dec script-depth) quoted? false result)
+
+            (and (zero? page-ref-depth) (zero? script-depth) (= \, c))
+            (recur (inc idx) (inc idx) page-ref-depth script-depth quoted? false
+                   (conj result (string/trim (subs s start idx))))
+
+            :else
+            (recur (inc idx) start page-ref-depth script-depth quoted? false result)))
+        (conj result (string/trim (subs s start)))))))
+
+(defn- macro-source->ast
+  [s]
+  (when (and (string/starts-with? s "{{")
+             (string/ends-with? s "}}"))
+    (let [content (-> s
+                      (subs 2 (- (count s) 2))
+                      string/triml)
+          [_ name arguments] (re-matches #"([^\s]+)(?:\s+([\s\S]*))?" content)]
+      (when name
+        ["Macro" {:name name
+                  :arguments (split-macro-arguments arguments)}]))))
+
+(defn- collect-macro-source
+  [items start]
+  (loop [remaining items
+         offset start
+         fragments []
+         scanned 0]
+    (if-let [[item & more] (seq remaining)]
+      (let [[typ content] item]
+        (cond
+          (= "Plain" typ)
+          (if-let [idx (string/index-of content "}}" offset)]
+            (let [end (+ idx 2)
+                  source (string/join "" (conj fragments (subs content offset end)))]
+              (if-let [macro (macro-source->ast source)]
+                {:macro macro :remaining remaining :offset end}
+                ;; Earlier items cannot contain another opener in an empty macro.
+                ;; Revisit the closing item in case it also starts a later macro.
+                {:skip (max 1 scanned)}))
+            (recur more 0 (conj fragments (subs content offset)) (inc scanned)))
+
+          :else
+          (if-let [item-source (inline-ast->source item)]
+            (recur more 0 (conj fragments item-source) (inc scanned))
+            ;; All openers before this barrier share the same failed scan.
+            {:skip scanned})))
+      {:skip scanned})))
+
+(defn- close-script-markup-in-macro
+  ;; Appends a single "}" to the last argument to close the outermost
+  ;; unmatched ^{/{_ bracket. Handles only depth-1 cases; deeper nesting
+  ;; (e.g. Ca^{^{2}}) is not supported and is not expected in practice.
+  [macro]
+  (update-in macro [1 :arguments]
+             (fn [arguments]
+               (update arguments (dec (count arguments)) str "}"))))
+
+(defn- recover-inline-macros
+  [inline-list]
+  (loop [remaining inline-list
+         offset 0
+         result []]
+    (if-let [[item & more] (seq remaining)]
+      (let [[typ content] item]
+        (cond
+          (= "Plain" typ)
+          (if-let [idx (string/index-of content "{{" offset)]
+            (let [{:keys [macro skip] :as scan} (collect-macro-source remaining idx)]
+              (if macro
+                (let [prefix (subs content offset idx)]
+                  (recur (:remaining scan) (:offset scan)
+                         (cond-> result
+                           (not (string/blank? prefix)) (conj ["Plain" prefix])
+                           true (conj macro))))
+                (recur (drop skip remaining) 0
+                       (into (conj result (if (zero? offset)
+                                            item
+                                            ["Plain" (subs content offset)]))
+                             (take (dec skip) more)))))
+            (let [suffix (subs content offset)]
+              (recur more 0
+                     (cond-> result
+                       (or (zero? offset) (not (string/blank? suffix)))
+                       (conj (if (zero? offset) item ["Plain" suffix]))))))
+
+          (and (= "Macro" typ)
+               (seq (:arguments content))
+               (unclosed-script-markup? (last (:arguments content)))
+               (= "Plain" (ffirst more))
+               (string/starts-with? (second (first more)) "}"))
+          (recur more 1 (conj result (close-script-markup-in-macro item)))
+
+          :else
+          (recur more 0 (conj result item))))
+      result)))
+
+(defn- normalize-macro-asts
+  [ast]
+  (walk/postwalk
+   (fn [x]
+     (if (inline-coll? x)
+       (recover-inline-macros x)
+       x))
+   ast))
+
+(defn- macro-with-script-markup?
+  [content]
+  (and (string/includes? content "{{")
+       (or (string/includes? content "^{")
+           (string/includes? content "_{"))))
+
 (defn collect-page-properties
   [ast config]
   (when (seq ast)
@@ -160,6 +365,8 @@
          (-> content
              (parse-json config)
              (common-util/json->clj)
+             (cond-> (macro-with-script-markup? content)
+               (normalize-macro-asts))
              (update-src-full-content content)
              (collect-page-properties config)))
        (catch :default e
@@ -169,6 +376,11 @@
   ([repo content format]
    (->edn content (get-default-config repo format))))
 
+(defn ->db-edn
+  "Wrapper around ->edn for DB graphs"
+  [content format]
+  (->edn "logseq_db_repo_stub" content format))
+
 (defn inline->edn
   [text config]
   (try
@@ -176,7 +388,9 @@
       {}
       (-> text
           (inline-parse-json config)
-          (common-util/json->clj)))
+          (common-util/json->clj)
+          (cond-> (macro-with-script-markup? text)
+            (normalize-macro-asts))))
     (catch :default _e
       [])))
 
@@ -189,18 +403,7 @@
           (not (contains? #{"Page_ref" "Block_ref"} ref-type))
 
           (and (contains? #{"Page_ref"} ref-type)
-               (or
-                ;; 2. excalidraw link
-                (common-config/draw? ref-value)
-
-                ;; 3. local asset link
-                (boolean (common-config/local-relative-asset? ref-value))))))))
-
-(defn link?
-  [format link]
-  (when (string? link)
-    (some-> (first (inline->edn link (default-config format)))
-            ast-link?)))
+               (boolean (common-config/local-relative-asset? ref-value)))))))
 
 (defn mldoc-link?
   "Check whether s is a link (including page/block refs)."
@@ -212,27 +415,9 @@
        (or (contains? #{"Nested_link"} (first result'))
            (contains? #{"Page_ref" "Block_ref" "Complex"} (first (:url (second result')))))))))
 
-(defn properties?
-  [ast]
-  (contains? #{"Properties" "Property_Drawer"} (ffirst ast)))
-
 (defn block-with-title?
   [type]
   (contains? #{"Paragraph"
                "Raw_Html"
                "Hiccup"
                "Heading"} type))
-
-(defn- has-title?
-  [repo content format]
-  (let [ast (->edn repo content format)]
-    (block-with-title? (ffirst (map first ast)))))
-
-(defn get-title&body
-  "parses content and returns [title body]
-   returns nil if no title"
-  [repo content format]
-  (let [lines (string/split-lines content)]
-    (if (has-title? repo content format)
-      [(first lines) (string/join "\n" (rest lines))]
-      [nil (string/join "\n" lines)])))

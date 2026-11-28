@@ -131,12 +131,9 @@
 (defn- ->dsl*
   [f]
   (cond
-    (and (vector? f) (= :priority (keyword (first f))))
-    (vec (cons (symbol :priority) (map symbol (rest f))))
-
-    ;; Stringify task property values to support multi-word values like "In Review"
-    (and (vector? f) (= :task (keyword (first f))))
-    (vec (cons (symbol :task) (map str (rest f))))
+    ;; Stringify task and priority values to support multi-word values like "In Review"
+    (and (vector? f) (contains? #{:task :priority} (keyword (first f))))
+    (vec (cons (symbol (first f)) (map str (rest f))))
 
     (and (vector? f) (= :page-ref (keyword (first f))))
     (->page-ref (second f))
@@ -144,20 +141,17 @@
     (and (vector? f) (= :tags (keyword (first f))))
     [(symbol :tags) (->page-ref (second f))]
 
-    (and (vector? f) (= :page-tags (keyword (first f))))
-    [(symbol :page-tags) (->page-ref (second f))]
-
     (and (vector? f) (= :between (keyword (first f))))
     (into [(symbol :between)] (map ->page-ref (rest f)))
 
     ;; property key value
-    (and (vector? f) (= 3 (count f)) (contains? #{:page-property :property :private-property} (keyword (first f))))
+    (and (vector? f) (= 3 (count f)) (contains? #{:property :private-property} (keyword (first f))))
     (let [l (if (page-ref/page-ref? (str (last f)))
               (symbol (last f))
               (last f))]
       (into [(symbol (first f))] [(second f) l]))
 
-    (and (vector? f) (contains? #{:page :tags :namespace} (keyword (first f))))
+    (and (vector? f) (contains? #{:page :tags} (keyword (first f))))
     (into [(symbol (first f))] (map ->page-ref (rest f)))
 
     :else f))

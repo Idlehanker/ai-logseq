@@ -1,4 +1,5 @@
 (ns logseq.publish.render
+  "Renders published content as HTML"
   (:require-macros [hiccups.core])
   (:require [clojure.string :as string]
             [hiccups.runtime]
@@ -10,7 +11,7 @@
             [logseq.publish.model :as publish-model]))
 
 ;; Timestamp in milliseconds used for cache busting static assets.
-(defonce version 1767194868810)
+(defonce version 1779272152856)
 
 (def ref-regex
   (js/RegExp. "\\[\\[([0-9a-fA-F-]{36})\\]\\]|\\(\\(([0-9a-fA-F-]{36})\\)\\)" "g"))
@@ -99,13 +100,19 @@
 (defn- icon-span
   [icon]
   (when (and (map? icon) (string? (:id icon)) (not (string/blank? (:id icon))))
+    (let [icon-type (:type icon)
+          icon-id (:id icon)
+          class-name (str "property-icon"
+                          (when (and (= :tabler-icon icon-type)
+                                     (not (string/blank? icon-id)))
+                            (str " ls-icon-" icon-id)))]
     [:span
      (cond->
-      {:class "property-icon"
+      {:class class-name
        :data-icon-id (:id icon)
        :data-icon-type (name (:type icon))}
        (:color icon)
-       (assoc :style (str "color: " (:color icon) ";")))]))
+       (assoc :style (str "color: " (:color icon) ";")))])))
 
 (defn- with-icon
   [icon nodes]
@@ -254,20 +261,26 @@
   (or (get property-type-by-ident prop-key)
       (get-in db-property/built-in-properties [prop-key :schema :type])))
 
+(defn property-hidden?
+  [prop-key property-hidden-by-ident]
+  (or (true? (get property-hidden-by-ident prop-key))
+      (true? (get-in db-property/built-in-properties [prop-key :schema :hide?]))))
+
 (defn page-ref->uuid [name name->uuid]
   (or (get name->uuid name)
       (get name->uuid (common-util/page-name-sanity-lc name))))
 
-(defn entity->link-node
-  [entity ctx]
+(defn- entity->link-node
+  [entity ctx prop-key]
   (let [title (publish-model/entity->title entity)
         uuid (:block/uuid entity)
         graph-uuid (:graph-uuid ctx)]
     (cond
       (and uuid graph-uuid (publish-model/page-entity? entity))
-      [[:a.page-ref {:href (str "/page/" graph-uuid "/" uuid)} title]]
+      [[:a.page-ref {:href (str "/page/" graph-uuid "/" uuid)}
+        (str (when (= prop-key :block/tags) "#") title)]]
       (common-util/url? title)
-      [:a {:href title} title]
+      [[:a {:href title} title]]
       :else
       [title])))
 
@@ -312,7 +325,7 @@
         (and ref-type? (get entities value))
         (let [entity (get entities value)]
           (with-icon (:logseq.property/icon entity)
-            (entity->link-node entity ctx)))
+            (entity->link-node entity ctx prop-key)))
 
         :else
         [(str value)])
@@ -349,7 +362,7 @@
                 props)
         props (->> props
                    (remove (fn [[k _]]
-                             (true? (get (:property-hidden-by-ident ctx) k))))
+                             (property-hidden? k (:property-hidden-by-ident ctx))))
                    (map (fn [[k v]]
                           (if (= k :block/tags)
                             [k (filter-tags v entities)]
@@ -370,7 +383,7 @@
                           props)]
        [:div.property
         [:dt.property-name (property-title k (:property-title-by-ident ctx))]
-        [:dd.property-value
+        [:dd.property-value {:dir "auto"}
          (into [:span] (normalize-nodes (property-value->nodes v k ctx entities)))]])]))
 
 (defn- property-ui-position
@@ -442,15 +455,15 @@
        (for [[k v] (sorted-properties props ctx)]
          [:div.positioned-property
           [:span.property-name (property-title k (:property-title-by-ident ctx))]
-          [:span.property-value
-           (into [:span] (positioned-value-nodes v k ctx entities))]])]
+          [:span.property-value {:dir "auto"}
+           (into [:span.inline-flex] (positioned-value-nodes v k ctx entities))]])]
 
       [:div {:class (str "positioned-properties " (name position))}
        (for [[k v] (sorted-properties props ctx)]
          [:span.positioned-property
-          (into [:span] (positioned-value-nodes v k ctx entities))])])))
+          (into [:span.inline-flex] (positioned-value-nodes v k ctx entities))])])))
 
-(def ^:private youtube-regex #"^((?:https?:)?//)?((?:www|m).)?((?:youtube.com|youtu.be|y2u.be|youtube-nocookie.com))(/(?:[\w-]+\?v=|embed/|v/)?)([\w-]+)([\S^\?]+)?$")
+(def ^:private youtube-regex #"^((?:https?:)?//)?((?:www|m).)?((?:youtube.com|youtu.be|y2u.be|youtube-nocookie.com))(/(?:shorts/|[\w-]+\?v=|embed/|v/)?)([\w-]+)([\S^\?]+)?$")
 (def ^:private vimeo-regex #"^((?:https?:)?//)?((?:www).)?((?:player.vimeo.com|vimeo.com))(/(?:video/)?)([\w-]+)(\S+)?$")
 (def ^:private bilibili-regex #"^((?:https?:)?//)?((?:www).)?((?:bilibili.com))(/(?:video/)?)([\w-]+)(\?p=(\d+))?(\S+)?$")
 (def ^:private loom-regex #"^((?:https?:)?//)?((?:www).)?((?:loom.com))(/(?:share/|embed/))([\w-]+)(\S+)?$")
@@ -683,6 +696,12 @@
         [node]
         [])
 
+      (= "Latex_Fragment" type)
+      (let [[mode s] data]
+        [[:span.math-inline
+          (cond-> {} (= "Displayed" mode) (assoc :data-display "true"))
+          (hiccups.runtime/escape-html (str s))]])
+
       :else
       (content->nodes (str data) uuid->title graph-uuid))))
 
@@ -712,8 +731,8 @@
         items)))
 
 (defn- block-ast->nodes
-  [ctx block-ast]
-  (let [[type data] block-ast]
+  [ctx block-ast']
+  (let [[type data] block-ast']
     (case type
       "Paragraph"
       (let [children (inline-coll->nodes ctx data)]
@@ -747,6 +766,16 @@
 
       "Horizontal_Rule"
       [[:hr]]
+
+      "Displayed_Math"
+      [[:div.math-block (hiccups.runtime/escape-html (str data))]]
+
+      "Latex_Environment"
+      (let [[_ name option content] block-ast'
+            tex (if (= (string/lower-case (str name)) "equation")
+                  (str content)
+                  (str "\\begin{" name "}" option "\n" content "\\end{" name "}"))]
+        [[:div.math-block (hiccups.runtime/escape-html tex)]])
 
       (let [fallback (content->nodes (str data) (:uuid->title ctx) (:graph-uuid ctx))]
         (when (seq fallback)
@@ -801,8 +830,7 @@
     :else (str value)))
 
 (defn block-content-nodes [block ctx depth]
-  (let [raw (or (:block/content block)
-                (:block/title block)
+  (let [raw (or (:block/title block)
                 (:block/name block)
                 "")
         heading (heading-level block depth)
@@ -822,11 +850,10 @@
                     block-level? :div.block-text
                     (some macro-embed-node? content) :div.block-text
                     :else :span.block-text)]
-    (into [container] content)))
+    (into [container {:dir "auto"}] content)))
 
 (defn block-raw-content [block]
-  (or (:block/content block)
-      (:block/title block)
+  (or (:block/title block)
       (:block/name block)
       ""))
 
@@ -869,7 +896,7 @@
 
 (defn- asset-node [block ctx]
   (let [asset-type (:logseq.property.asset/type block)
-        asset-url (asset-url block ctx)
+        asset-url' (asset-url block ctx)
         external-url (:logseq.property.asset/external-url block)
         title (or (:block/title block) (str asset-type))
         ext (string/lower-case (or asset-type ""))
@@ -888,27 +915,27 @@
                                     width
                                     "w"))))
                       (string/join ", ")))]
-    (when asset-url
+    (when asset-url'
       (cond
-        (contains? #{"png" "jpg" "jpeg" "gif" "webp" "svg" "bmp" "avif"} ext)
-        [:img.asset-image (cond-> {:src asset-url :alt title}
+        (contains? #{"png" "jpg" "jpeg" "gif" "webp" "svg" "bmp" "avif" "jxl"} ext)
+        [:img.asset-image (cond-> {:src asset-url' :alt title}
                             srcset (assoc :srcset srcset :sizes publish-image-sizes-attr))]
 
         (contains? #{"mp4" "webm" "mov"} ext)
-        [:video.asset-video {:src asset-url :controls true}]
+        [:video.asset-video {:src asset-url' :controls true}]
 
         (contains? #{"mp3" "wav" "ogg"} ext)
-        [:audio.asset-audio {:src asset-url :controls true}]
+        [:audio.asset-audio {:src asset-url' :controls true}]
 
         :else
-        [:a.asset-link {:href asset-url :target "_blank"} title]))))
+        [:a.asset-link {:href asset-url' :target "_blank"} title]))))
 
 (defn block-display-node [block ctx depth]
   (let [display-type (:logseq.property.node/display-type block)
-        asset-node (when (:logseq.property.asset/type block)
-                     (asset-node block ctx))]
+        asset-node' (when (:logseq.property.asset/type block)
+                      (asset-node block ctx))]
     (case display-type
-      :asset asset-node
+      :asset asset-node'
       :code
       (let [lang (:logseq.property.code/lang block)
             attrs (cond-> {:class "code-block"}
@@ -921,7 +948,7 @@
       :quote
       [:blockquote.quote-block (block-content-nodes block ctx depth)]
 
-      (or asset-node
+      (or asset-node'
           (block-content-nodes block ctx depth)))))
 
 (defn block-content-from-ref [ref ctx]
@@ -934,7 +961,7 @@
                     (if (seq ast)
                       (mapcat #(inline->nodes ctx %) ast)
                       (content->nodes raw (:uuid->title ctx) (:graph-uuid ctx)))))]
-    (into [(if block-level? :div.block-text :span.block-text)] content)))
+    (into [(if block-level? :div.block-text :span.block-text) {:dir "auto"}] content)))
 
 (comment
   (def ^:private void-tags
@@ -1085,7 +1112,7 @@
          distinct
          sort)))
 
-(defn render-page-html
+(defn ^:large-vars/cleanup-todo render-page-html
   [transit page-uuid-str refs-data tagged-nodes]
   (let [payload (publish-common/read-transit-safe transit)
         meta (publish-common/get-publish-meta payload)

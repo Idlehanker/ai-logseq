@@ -1,11 +1,25 @@
 (ns frontend.util-test
   (:require [cljs.test :refer [deftest is testing]]
             [frontend.util :as util]
-            [frontend.config :as config]))
+            [goog.object :as gobj]))
 
-(deftest test-find-first
-  (testing "find-first"
-    (is (= 1 (util/find-first identity [1])))))
+(deftest test-split-graphemes
+  (testing "split-graphemes returns individual grapheme clusters"
+    (is (= ["a" "b" "c"] (util/split-graphemes "abc")))
+    (is (= ["😀"] (util/split-graphemes "😀")))
+    (is (= ["a" "😀" "b"] (util/split-graphemes "a😀b")))
+    (is (= ["e\u0301" "x"] (util/split-graphemes "e\u0301x")))
+    (is (= ["中" "文"] (util/split-graphemes "中文")))
+    (is (= [] (util/split-graphemes "")))))
+
+(deftest test-get-graphemes-pos
+  (testing "get-graphemes-pos counts grapheme clusters up to index"
+    (is (= 3 (util/get-graphemes-pos "abc" 3)))
+    (is (= 1 (util/get-graphemes-pos "😀bc" 2)))
+    (is (= 3 (util/get-graphemes-pos "a😀c" 4)))
+    (is (= 1 (util/get-graphemes-pos "e\u0301x" 2)))
+    (is (= 0 (util/get-graphemes-pos "abc" 0)))
+    (is (= 2 (util/get-graphemes-pos "中文字" 2)))))
 
 (deftest test-delete-emoji-current-pos
   (testing "safe current position from end for emoji"
@@ -39,24 +53,6 @@
     (is (= 1 (util/get-line-pos "abc\n😀d\ne" 6)))
     (is (= 2 (util/get-line-pos "ab\nc😀d\ne" 6)))))
 
-(deftest test-get-text-range
-  (testing "get-text-range"
-    (is (= "" (util/get-text-range "abcdefg" 0 true)))
-    (is (= "" (util/get-text-range "abcdefg" 0 false)))
-    (is (= "abcdefg" (util/get-text-range "abcdefg" 10 true)))
-    (is (= "abcdefg" (util/get-text-range "abcdefg" 10 false)))
-    (is (= "abc" (util/get-text-range "abcdefg" 3 true)))
-    (is (= "abc" (util/get-text-range "abcdefg" 3 false)))
-    (is (= "abc" (util/get-text-range "abcdefg\nhijklmn" 3 true)))
-    (is (= "abcdefg\nhij" (util/get-text-range "abcdefg\nhijklmn" 3 false)))
-    (is (= "abcdefg\nhijklmn" (util/get-text-range "abcdefg\nhijklmn" 10 false)))
-    (is (= "abcdefg\nhijklmn\nopq" (util/get-text-range "abcdefg\nhijklmn\nopqrst" 3 false)))
-    (is (= "a😀b" (util/get-text-range "a😀bcdefg" 3 true)))
-    (is (= "a😀b" (util/get-text-range "a😀bcdefg" 3 false)))
-    (is (= "a😀b" (util/get-text-range "a😀bcdefg\nhijklmn" 3 true)))
-    (is (= "a😀bcdefg\nhij" (util/get-text-range "a😀bcdefg\nhijklmn" 3 false)))
-    (is (= "a😀bcdefg\nh😀i" (util/get-text-range "a😀bcdefg\nh😀ijklmn" 3 false)))))
-
 (deftest test-memoize-last
   (testing "memoize-last add test"
     (let [actual-ops (atom 0)
@@ -77,15 +73,71 @@
       (is (= (m+ 3 5) 8))
       (is (= @actual-ops 4)))))
 
-(deftest test-media-format-from-input
-  (testing "predicate file type from ext (html5 supported)"
-    (is (= (config/ext-of-audio? "file.mp3") true))
-    (is (= (config/ext-of-audio? "fIle.mP3") true))
-    (is (= (config/ext-of-audio? "https://x.com/file.mp3") true))
-    (is (= (config/ext-of-audio? "file.wma") false))
-    (is (= (config/ext-of-audio? "file.wma" false) true))
-    (is (= (config/ext-of-video? "file.mp4") true))
-    (is (= (config/ext-of-video? "file.mp3") false))
-    (is (= (config/ext-of-image? "file.svg") true))
-    (is (= (config/ext-of-image? "a.file.png") true))
-    (is (= (config/ext-of-image? "file.tiff") false))))
+(deftest goog-event-is-composing?-ignores-native-cmdk-events
+  (testing "native addEventListener IME Enter is invisible to goog-event-is-composing?"
+    (let [event (js-obj)]
+      (gobj/set event "key" "Enter")
+      (gobj/set event "keyCode" 229)
+      (gobj/set event "isComposing" true)
+      (is (nil? (util/goog-event-is-composing? event)))
+      (is (nil? (util/goog-event-is-composing? event true))))))
+
+(deftest native-event-is-composing?-detects-ime-process-enter
+  (testing "plain native Enter is not composing"
+    (let [event (js-obj)]
+      (gobj/set event "key" "Enter")
+      (gobj/set event "keyCode" 13)
+      (gobj/set event "isComposing" false)
+      (is (false? (boolean (util/native-event-is-composing? event))))))
+
+  (testing "macOS IME commit Enter uses keyCode 229"
+    (let [event (js-obj)]
+      (gobj/set event "key" "Enter")
+      (gobj/set event "keyCode" 229)
+      (gobj/set event "isComposing" false)
+      (is (true? (util/native-event-is-composing? event)))))
+
+  (testing "IME Process key is composing"
+    (let [event (js-obj)]
+      (gobj/set event "key" "Process")
+      (gobj/set event "keyCode" 229)
+      (gobj/set event "isComposing" false)
+      (is (true? (util/native-event-is-composing? event)))))
+
+  (testing "isComposing true is composing even with keyCode 13"
+    (let [event (js-obj)]
+      (gobj/set event "key" "Enter")
+      (gobj/set event "keyCode" 13)
+      (gobj/set event "isComposing" true)
+      (is (true? (util/native-event-is-composing? event))))))
+
+(defn- mock-ls-block
+  [{:keys [blockid class-name inner]}]
+  (let [class-name (or class-name "ls-block")
+        classes (set (.split class-name " "))]
+    #js {:className class-name
+         :classList #js {:contains (fn [class] (contains? classes class))}
+         :getAttribute (fn [attr]
+                         (case attr
+                           "blockid" blockid
+                           "id" (when blockid (str "ls-block-" blockid))
+                           nil))
+         :querySelector (fn [_] inner)}))
+
+(deftest selection-node-block-id-resolves-property-value-container
+  (let [value-uuid #uuid "11111111-1111-1111-1111-111111111111"
+        inner (mock-ls-block {:blockid (str value-uuid)})
+        wrapper (mock-ls-block {:class-name "ls-block property-value-container"
+                                :inner inner})
+        empty-wrapper (mock-ls-block {:class-name "ls-block property-value-container"})]
+    (is (= value-uuid (util/selection-node-block-id inner))
+        "Inner property-value blocks keep their own blockid")
+    (is (= value-uuid (util/selection-node-block-id wrapper))
+        "Selecting the wrapper still copies/cuts the inner text property value")
+    (is (nil? (util/selection-node-block-id empty-wrapper))
+        "Empty property-value wrappers have no block to copy")
+    (is (nil? (util/selection-node-block-id (str "ls-block-" value-uuid)))
+        "Non-element inputs such as block id strings return nil instead of throwing")
+    (is (nil? (util/selection-node-block-id nil)))
+    (is (= inner (util/unwrap-property-value-container wrapper)))
+    (is (= inner (util/unwrap-property-value-container inner)))))

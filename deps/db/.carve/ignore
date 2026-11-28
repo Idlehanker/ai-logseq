@@ -1,8 +1,4 @@
 ;; API
-logseq.db.file-based.rules/rules
-;; API
-logseq.db.file-based.schema/retract-attributes
-;; API
 logseq.db.frontend.rules/db-query-dsl-rules
 ;; API
 logseq.db.frontend.rules/extract-rules
@@ -11,6 +7,14 @@ logseq.db.frontend.rules/rules
 ;; API
 logseq.db.frontend.rules/rules-dependencies
 ;; API
+logseq.db.frontend.query-dsl/pre-transform
+;; API
+logseq.db.frontend.query-dsl/simplify-query
+;; API
+logseq.db.frontend.query-dsl/get-timestamp-property
+;; API
+logseq.db.frontend.query-dsl/custom-readers
+;; API
 logseq.db.frontend.inputs/resolve-input
 ;; API
 logseq.db.frontend.class/build-new-class
@@ -18,6 +22,8 @@ logseq.db.frontend.class/build-new-class
 logseq.db.frontend.class/logseq-class?
 ;; API
 logseq.db.frontend.class/disallowed-inline-tags
+;; Used outside deps/db by frontend worker flashcard and query-dsl handlers.
+logseq.db.frontend.class/card-class-ids
 ;; API
 logseq.db.frontend.db-ident/ensure-unique-db-ident
 ;; API
@@ -31,11 +37,15 @@ logseq.db.sqlite.export/validate-export
 ;; API
 logseq.db.sqlite.export/build-import
 ;; API
+logseq.db.sqlite.export/diff-exports
+;; API
 logseq.db.common.view/get-property-values
 ;; API
 logseq.db.common.view/get-view-data
 ;; API
 logseq.db.common.initial-data/with-parent
+;; API
+logseq.db.common.initial-data/get-block-refs
 ;; API
 logseq.db.common.initial-data/get-block-and-children
 ;; API
@@ -51,6 +61,9 @@ logseq.db.sqlite.gc/gc-kvs-table-node-version!
 ;; API
 logseq.db.sqlite.gc/ensure-no-garbage
 ;; API
-logseq.db.common.entity-util/entity->map
+logseq.db.frontend.entity-util/entity->map
 ;; documenting keywords
 logseq.db.frontend.kv-entity/kv-entities
+;; API
+logseq.db.common.normalize/replace-attr-retract-with-retract-entity-v2
+logseq.db.common.normalize/normalize-tx-data

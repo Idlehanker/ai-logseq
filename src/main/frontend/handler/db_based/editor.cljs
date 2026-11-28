@@ -1,12 +1,11 @@
 (ns frontend.handler.db-based.editor
   "DB-based graph implementation"
-  (:require [clojure.string :as string]
-            [frontend.commands :as commands]
-            [frontend.config :as config]
-            [frontend.db :as db]
+  (:require [frontend.commands :as commands]
+            [frontend.context.i18n :refer [t]]
+            [frontend.db.async :as db-async]
             [frontend.format.block :as block]
-            [frontend.format.mldoc :as mldoc]
             [frontend.handler.common.config-edn :as config-edn-common-handler]
+            [frontend.handler.notification :as notification]
             [frontend.handler.property :as property-handler]
             [frontend.handler.repo-config :as repo-config-handler]
             [frontend.handler.ui :as ui-handler]
@@ -14,90 +13,87 @@
             [frontend.schema.handler.repo-config :as repo-config-schema]
             [frontend.state :as state]
             [frontend.util :as util]
-            [logseq.db.frontend.content :as db-content]
+            [logseq.common.uuid :as common-uuid]
+            [logseq.graph-parser.db-input :as db-input]
             [logseq.outliner.op]
             [promesa.core :as p]))
 
-(defn- remove-non-existed-refs!
-  [refs]
-  (remove (fn [x] (or
-                   (and (vector? x)
-                        (= :block/uuid (first x))
-                        (nil? (db/entity x)))
-                   (and (map? x)
-                        (util/uuid-string? (:block/title x))
-                        (:block/uuid x)
-                        (nil? (db/entity [:block/uuid (:block/uuid x)])))
-                   (nil? x))) refs))
+(defn- ref-summary
+  [ref]
+  (select-keys ref [:db/id :block/uuid :block/title :block/name :db/ident :block/tags]))
 
-(defn- use-cached-refs!
-  [refs block]
-  (let [refs (remove #(= (:block/uuid block) (:block/uuid %)) refs)
-        cached-refs (->> @(:editor/block-refs @state/state)
-                         (concat (map (fn [ref]
-                                        (select-keys ref [:db/id :block/uuid :block/title]))
-                                      (:block/refs (db/entity (:db/id block)))))
-                         (util/distinct-by-last-wins :block/uuid))
-        title->ref (zipmap (map :block/title cached-refs) cached-refs)]
-    (map (fn [x]
-           (if-let [ref (and (map? x) (title->ref (:block/title x)))]
-             (assoc ref :block.temp/original-page-name
-                    (:block.temp/original-page-name x))
-             x))
-         refs)))
+(defn- collect-known-refs
+  [block]
+  (->> (concat (state/get-state :editor/block-refs)
+               (map ref-summary (:block/refs block)))
+       (util/distinct-by-last-wins :block/uuid)))
+
+(defn- warn-missing-uuid-refs!
+  "Warn once per [:block/uuid id] ref that doesn't resolve to an entity."
+  [refs]
+  (when-let [uuids (seq (into #{}
+                              (keep (fn [ref]
+                                      (when (and (vector? ref)
+                                                 (= :block/uuid (first ref))
+                                                 (uuid? (second ref)))
+                                        (second ref))))
+                              refs))]
+    (when-let [repo (state/get-current-repo)]
+      (p/let [results (db-async/<get-blocks repo uuids)]
+        (doseq [{:keys [block]} results]
+          (when (nil? block)
+            (notification/show! (t :block/ref-not-exist) :warning)))))))
 
 (defn wrap-parse-block
-  [{:block/keys [title level] :as block}]
-  (let [block (or (and (:db/id block) (db/entity (:db/id block))) block)
-        block (if (nil? title)
-                block
-                (let [ast (mldoc/->edn (string/trim title) :markdown)
-                      first-elem-type (first (ffirst ast))
-                      block-with-title? (mldoc/block-with-title? first-elem-type)
-                      content' (str (config/get-block-pattern :markdown) (if block-with-title? " " "\n") title)
-                      parsed-block (block/parse-block (assoc block :block/title content'))
-                      block' (-> (merge block parsed-block {:block/title title})
-                                 (dissoc :block/format))]
-                  (update block' :block/refs
-                          (fn [refs]
-                            (-> refs
-                                remove-non-existed-refs!
-                                (use-cached-refs! block))))))
-        title' (db-content/title-ref->id-ref (or (get block :block/title) title) (:block/refs block))
-        result (-> block
-                   (merge (if level {:block/level level} {}))
-                   (assoc :block/title title'))]
-    result))
+  [block]
+  (let [parsed (db-input/parse-block-input
+                block {:repo (state/get-current-repo)
+                       :user-config (state/get-config)
+                       :date-formatter (state/get-date-formatter)
+                       :cached-refs (collect-known-refs block)
+                       :parse-block (fn [block _options] (block/parse-block block))
+                       :resolve-refs (fn [refs _ast _tags] refs)})]
+    (warn-missing-uuid-refs! (:block/refs parsed))
+    parsed))
 
 (defn save-file!
   "This fn is the db version of file-handler/alter-file"
   [path content]
   (let [file-valid? (if (= path "logseq/config.edn")
-                      (do (config-edn-common-handler/detect-deprecations path content {:db-graph? true})
+                      (do (config-edn-common-handler/detect-deprecations path content)
                           (config-edn-common-handler/validate-config-edn path content repo-config-schema/Config-edn))
                       true)]
 
     (when file-valid?
-      (p/do!
-       (db/transact! [{:file/path path
-                       :file/content content
-                       :file/created-at (js/Date.)
-                       :file/last-modified-at (js/Date.)}])
-      ;; Post save
-       (cond (= path "logseq/config.edn")
-             (p/let [_ (repo-config-handler/restore-repo-config! (state/get-current-repo) content)]
-               (state/pub-event! [:shortcut/refresh]))
-             (= path "logseq/custom.css")
-             (ui-handler/add-style-if-exists!))))))
+      (p/let [repo (state/get-current-repo)
+              file-entity (state/<invoke-db-worker :thread-api/pull repo [:db/id] [:file/path path])]
+        (p/do!
+         (state/<invoke-db-worker :thread-api/transact
+                                  repo
+                                  [(cond-> {:file/path path
+                                            :file/content content
+                                            :file/created-at (js/Date.)
+                                            :file/last-modified-at (js/Date.)}
+                                     (nil? file-entity)
+                                     (assoc :block/uuid (common-uuid/gen-uuid :builtin-block-uuid path)))]
+                                  nil
+                                  nil)
+        ;; Post save
+         (cond (= path "logseq/config.edn")
+               (p/let [_ (repo-config-handler/restore-repo-config! repo content)]
+                 (state/pub-event! [:shortcut/refresh]))
+               (= path "logseq/custom.css")
+               (ui-handler/add-style-if-exists!)))))))
 
 (defn batch-set-heading!
   [block-ids heading]
-  (ui-outliner-tx/transact!
-   {:outliner-op :save-block}
-   (doseq [id block-ids]
-     (let [e (db/entity [:block/uuid id])
-           raw-title (:block/raw-title e)
-           new-raw-title (commands/clear-markdown-heading raw-title)]
-       (when (not= new-raw-title raw-title)
-         (property-handler/set-block-property! id :block/title new-raw-title))))
-   (property-handler/batch-set-block-property! block-ids :logseq.property/heading heading)))
+  (let [repo (state/get-current-repo)]
+    (p/let [results (db-async/<get-blocks repo block-ids)
+            blocks (keep :block results)]
+      (ui-outliner-tx/transact!
+       {:outliner-op :save-block}
+       (doseq [{:block/keys [uuid raw-title]} blocks]
+         (let [new-raw-title (commands/clear-markdown-heading raw-title)]
+           (when (not= new-raw-title raw-title)
+             (property-handler/set-block-property! uuid :block/title new-raw-title))))
+       (property-handler/batch-set-block-property! block-ids :logseq.property/heading heading)))))

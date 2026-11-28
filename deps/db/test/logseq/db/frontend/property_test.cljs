@@ -43,3 +43,47 @@
           sorted-entities [p1 p2]
           tx-data (db-property/normalize-sorted-entities-block-order sorted-entities)]
       (is (empty? tx-data)))))
+
+(deftest reaction-built-in-properties
+  (let [props db-property/built-in-properties]
+    (testing "entries exist"
+      (is (contains? props :logseq.property.reaction/emoji-id))
+      (is (contains? props :logseq.property.reaction/target)))
+
+    (testing "schema types"
+      (is (= :string (get-in props [:logseq.property.reaction/emoji-id :schema :type])))
+      (is (= :node (get-in props [:logseq.property.reaction/target :schema :type]))))
+
+    (testing "internal visibility"
+      (is (= false (get-in props [:logseq.property.reaction/emoji-id :schema :public?])))
+      (is (= false (get-in props [:logseq.property.reaction/target :schema :public?])))
+      (is (= true (get-in props [:logseq.property.reaction/emoji-id :schema :hide?])))
+      (is (= true (get-in props [:logseq.property.reaction/target :schema :hide?]))))
+
+    (testing "logseq property namespace"
+      (is (db-property/logseq-property? :logseq.property.reaction/emoji-id))
+      (is (db-property/logseq-property? :logseq.property.reaction/target)))))
+
+(deftest comments-built-in-properties
+  (let [props db-property/built-in-properties
+        property :logseq.property.comments/blocks]
+    (is (contains? props property))
+    (is (= "Commented blocks" (get-in props [property :title])))
+    (is (= :node (get-in props [property :schema :type])))
+    (is (= :many (get-in props [property :schema :cardinality])))
+    (is (= false (get-in props [property :schema :public?])))
+    (is (= true (get-in props [property :schema :hide?])))
+    (is (db-property/logseq-property? property))))
+
+(deftest assignee-built-in-property
+  (let [property (get db-property/built-in-properties :logseq.property/assignee)]
+    (testing "schema"
+      (is (= "Assignee" (:title property)))
+      (is (= :node (get-in property [:schema :type])))
+      (is (= :many (get-in property [:schema :cardinality])))
+      (is (= true (get-in property [:schema :public?]))))
+
+    (testing "queryable built-in logseq property"
+      (is (= true (:queryable? property)))
+      (is (contains? db-property/public-built-in-properties :logseq.property/assignee))
+      (is (db-property/logseq-property? :logseq.property/assignee)))))

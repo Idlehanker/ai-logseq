@@ -2,9 +2,9 @@
   "Fns to handle block content e.g. internal ids"
   (:require [clojure.string :as string]
             [datascript.core :as d]
+            [datascript.impl.entity :as de]
             [logseq.common.util :as common-util]
             [logseq.common.util.page-ref :as page-ref]
-            [logseq.db.common.entity-util :as common-entity-util]
             [logseq.db.frontend.entity-util :as entity-util]))
 
 ;; [[uuid]]
@@ -17,13 +17,29 @@
     ")"
     "\\]\\]")))
 
+(def ^:private id-or-tag-ref-pattern
+  (re-pattern
+   (str
+    "(#?)"
+    "\\[\\["
+    "("
+    common-util/uuid-pattern
+    ")"
+    "\\]\\]")))
+
+(defn- replace-literal
+  "Replaces all `match` strings in `s` with `replacement`. Unlike
+  `string/replace`, `$` patterns in `replacement` are kept as is."
+  [s match replacement]
+  (string/replace s (re-pattern (common-util/escape-regex-chars match)) (constantly replacement)))
+
 (defn content-id-ref->page
   "Convert id ref backs to page name using refs."
   [content refs]
   (reduce
    (fn [content ref]
      (if (:block/title ref)
-       (string/replace content (page-ref/->page-ref (:block/uuid ref)) (:block/title ref))
+       (replace-literal content (page-ref/->page-ref (:block/uuid ref)) (:block/title ref))
        content))
    content
    refs))
@@ -49,7 +65,7 @@
                  ;; The caller need to handle situations including
                  ;; mutual references and circle references.
                  refs*
-                 (cond->> (filter common-entity-util/page? refs*)
+                 (cond->> (filter entity-util/page? refs*)
                    (and db (false? replace-pages-with-same-name?))
                    (remove (fn [e]
                              (> (count (entity-util/get-pages-by-name db (:block/title e))) 1)))))
@@ -59,12 +75,12 @@
          (fn [content ref]
            (if (:block/title ref)
              (let [content' (if (not (string/includes? (:block/title ref) " "))
-                              (string/replace content
-                                              (str "#" (page-ref/->page-ref (:block/uuid ref)))
-                                              (str "#" (:block/title ref)))
+                              (replace-literal content
+                                               (str "#" (page-ref/->page-ref (:block/uuid ref)))
+                                               (str "#" (:block/title ref)))
                               content)]
-               (string/replace content' (page-ref/->page-ref (:block/uuid ref))
-                               (page-ref/->page-ref (:block/title ref))))
+               (replace-literal content' (page-ref/->page-ref (:block/uuid ref))
+                                (page-ref/->page-ref (:block/title ref))))
              content))
          content
          (sort-refs refs))
@@ -72,10 +88,15 @@
 
 (defn get-matched-ids
   [content]
-  (->> (re-seq id-ref-pattern content)
-       (distinct)
-       (map second)
-       (map uuid)))
+  (some->> (re-seq id-ref-pattern content)
+           (distinct)
+           (map second)
+           (filter common-util/uuid-string?)
+           (map uuid)))
+
+(defn title-has-id-ref?
+  [title]
+  (boolean (some->> title (re-find id-ref-pattern))))
 
 (defn- replace-tag-ref
   [content page-name id]
@@ -87,7 +108,7 @@
     ;; Safari doesn't support look behind, don't use
     ;; TODO: parse via mldoc
     (string/replace content
-                    (re-pattern (str "(?i)(^|\\s)(" (common-util/escape-regex-chars page-name) ")(?=[,\\.]*($|\\s))"))
+                    (re-pattern (str "(?i)(^|\\s|\\()(" (common-util/escape-regex-chars page-name) ")(?=[,\\.\\)]*($|\\s|\\)))"))
                     ;;    case_insense^    ^lhs   ^_grp2                       look_ahead^         ^_grp3
                     (fn [[_match lhs _grp2 _grp3]]
                       (str lhs r)))))
@@ -95,7 +116,10 @@
 (defn- replace-page-ref
   [content page-name id]
   (let [[page wrapped-id] (map page-ref/->page-ref [page-name id])]
-    (common-util/replace-ignore-case content page wrapped-id)))
+    (string/replace content
+                    ;; Don't replace #[[]] as that is a tag and is handled separately in replace-tag-ref
+                    (re-pattern (str "(?i)" "(^|[^#])"
+                                     (common-util/escape-regex-chars page))) (str "$1" wrapped-id))))
 
 (defn- replace-page-ref-with-id
   [content page-name id replace-tag?]
@@ -106,6 +130,13 @@
     (if replace-tag?
       (replace-tag-ref content' page-name id)
       content')))
+
+(defn- ref-replacement-title
+  [{:block/keys [title] original-page-name :block.temp/original-page-name}]
+  (or (when (and (string? original-page-name)
+                 (not (common-util/uuid-string? original-page-name)))
+        original-page-name)
+      title))
 
 (defn title-ref->id-ref
   "Convert ref to id refs e.g. `[[page name]] -> [[uuid]]."
@@ -127,10 +158,10 @@
                         ref)))
                    sort-refs)]
     (reduce
-     (fn [content {uuid' :block/uuid :block/keys [title]}]
-       (replace-page-ref-with-id content title uuid' replace-tag?))
+     (fn [content {uuid' :block/uuid :as ref}]
+       (replace-page-ref-with-id content (ref-replacement-title ref) uuid' replace-tag?))
      title
-     (filter :block/title refs'))))
+     (filter #(and (:block/title %) (:block/uuid %)) refs'))))
 
 (defn update-block-content
   "Replace `[[internal-id]]` with `[[page name]]`"
@@ -177,28 +208,82 @@
     (sort-refs tags))
    (string/trim)))
 
+(defn- title-ref-replacement
+  [id->title matched hash-prefix id]
+  (if-let [ref-title (get id->title id)]
+    (if (and (= "#" hash-prefix)
+             (not (string/includes? ref-title " ")))
+      (str "#" ref-title)
+      (str hash-prefix (page-ref/->page-ref ref-title)))
+    matched))
+
+(defn- replace-title-refs-once
+  [content id->title]
+  (string/replace content id-or-tag-ref-pattern
+                  #(apply title-ref-replacement id->title %)))
+
+(defn- ref->title-entry
+  [replace-block-refs? {:block/keys [title]
+                        block-uuid :block/uuid
+                        :as ref}]
+  (when (and block-uuid
+             (string? title)
+             (or replace-block-refs?
+                 (entity-util/page? ref)))
+    [(str block-uuid) title]))
+
+(defn- title-ref-entities
+  "Id refs are self-contained in the title, so their targets can be resolved
+   directly without relying on :block/refs being up to date."
+  [ent]
+  (when (de/entity? ent)
+    (keep #(d/entity (.-db ent) [:block/uuid %])
+          (get-matched-ids (:block/title ent)))))
+
+(defn- block-ref-id->title
+  [ent max-depth replace-block-refs?]
+  (loop [frontier (into (set (:block/refs ent))
+                        (title-ref-entities ent))
+         seen-ids #{}
+         id->title {}
+         depth 0]
+    (if (or (>= depth max-depth)
+            (empty? frontier))
+      id->title
+      (let [ref-entity? (fn [ref] (or (map? ref) (de/entity? ref)))
+            refs (filter ref-entity? frontier)
+            new-refs (remove (fn [ref]
+                               (contains? seen-ids (:block/uuid ref)))
+                             refs)
+            seen-ids' (into seen-ids (keep :block/uuid) new-refs)
+            id->title' (into id->title
+                             (keep #(ref->title-entry replace-block-refs? %))
+                             new-refs)
+            next-frontier (->> new-refs
+                               (mapcat (fn [ref]
+                                         (concat (:block/refs ref)
+                                                 (title-ref-entities ref))))
+                               (filter ref-entity?)
+                               set)]
+        (recur next-frontier seen-ids' id->title' (inc depth))))))
+
 (defn recur-replace-uuid-in-block-title
   "Convert id ref (recursively) backs to page name refs, returns replaced title"
   ([ent]
    (recur-replace-uuid-in-block-title ent 10))
   ([ent max-depth]
-   (if (some->> (:block/title ent) (re-find id-ref-pattern))
-     (let [ref-set (loop [result-refs (:block/refs ent)
-                          current-refs (:block/refs ent)
-                          depth 0]
-                     (if (or (>= depth max-depth) (empty? current-refs))
-                       result-refs
-                       (let [next-refs (set (mapcat :block/refs current-refs))
-                             result-refs' (apply conj result-refs next-refs)]
-                         (if (= (count result-refs') (count result-refs))
-                           result-refs
-                           (recur (apply conj result-refs next-refs) next-refs (inc depth))))))
-           opts {:replace-block-id? true}]
-       (loop [result (id-ref->title-ref (:block/title ent) ref-set opts)
-              last-result nil
-              depth 0]
-         (if (or (>= depth max-depth)
-                 (= last-result result))
-           result
-           (recur (id-ref->title-ref result ref-set opts) result (inc depth)))))
-     (:block/title ent))))
+   (recur-replace-uuid-in-block-title ent max-depth {}))
+  ([ent max-depth {:keys [replace-block-refs?]
+                   :or {replace-block-refs? true}}]
+   (let [title (:block/title ent)]
+     (if (some->> title (re-find id-ref-pattern))
+       (let [id->title (block-ref-id->title ent max-depth replace-block-refs?)]
+         (loop [result title depth 0]
+           (if (or (>= depth max-depth)
+                   (not (re-find id-ref-pattern result)))
+             result
+             (let [next-result (replace-title-refs-once result id->title)]
+               (if (= result next-result)
+                 result
+                 (recur next-result (inc depth)))))))
+       title))))

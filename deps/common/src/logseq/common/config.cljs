@@ -30,20 +30,48 @@
 
 (defonce asset-protocol "assets://")
 
+(def local-file-asset-prefix "assets://localhost/logseq__file")
+
 (defonce db-version-prefix "logseq_db_")
 (defonce file-version-prefix "logseq_local_")
 
+(defn strip-leading-db-version-prefix
+  "Trim `s` and strip exactly one leading db prefix for display values."
+  [s]
+  (if (string? s)
+    (let [trimmed (string/trim s)]
+      (string/trim
+       (if (string/starts-with? trimmed db-version-prefix)
+         (subs trimmed (count db-version-prefix))
+         trimmed)))
+    s))
+
+(defn canonicalize-db-version-repo
+  "Trim a repo/graph name and normalize it to exactly one leading db prefix."
+  [s]
+  (when-let [trimmed (some-> s str string/trim not-empty)]
+    (let [stripped (loop [graph-name trimmed]
+                     (if (string/starts-with? graph-name db-version-prefix)
+                       (recur (string/trim (subs graph-name (count db-version-prefix))))
+                       graph-name))]
+      (when (seq stripped)
+        (str db-version-prefix stripped)))))
+
+(defonce default-graphs-dir "~/logseq/graphs")
 (defonce local-assets-dir "assets")
+(def max-asset-size (* 200 1024 1024))
 (defonce unlinked-graphs-dir "Unlinked graphs")
 
 (defonce favorites-page-name "$$$favorites")
 (defonce views-page-name "$$$views")
 (defonce library-page-name "Library")
 (defonce quick-add-page-name "Quick add")
+(defonce recycle-page-name "Recycle")
 
 (defn local-relative-asset?
   [s]
   (and (string? s)
+       (not (string/includes? s "://"))
        (re-find (re-pattern (str "^[./]*" local-assets-dir)) s)))
 
 (defn local-protocol-asset?
@@ -66,28 +94,6 @@
         (string/replace-first asset-protocol "file://"))
     s))
 
-(defonce default-draw-directory "draws")
-;; TODO read configurable value?
-(defonce default-whiteboards-directory "whiteboards")
-
-(defn draw?
-  [path]
-  (string/starts-with? path default-draw-directory))
-
-(defn whiteboard?
-  [path]
-  (and path
-       (string/includes? path (str default-whiteboards-directory "/"))
-       (string/ends-with? path ".edn")))
-
-;; TODO: rename
-(defonce mldoc-support-formats
-  #{:org :markdown :md})
-
-(defn mldoc-support?
-  [format]
-  (contains? mldoc-support-formats (keyword format)))
-
 (defn text-formats
   []
   #{:json :org :md :yml :dat :asciidoc :rst :txt :markdown :adoc :html :js :ts :edn :clj :ml :rb :ex :erl :java :php :c :css
@@ -95,36 +101,12 @@
 
 (defn img-formats
   []
-  #{:gif :svg :jpeg :ico :png :jpg :bmp :webp})
+  #{:gif :svg :jpeg :ico :png :jpg :bmp :webp :avif :cr2 :jxl})
 
-(defn get-date-formatter
-  [config]
-  (or
-   (:journal/page-title-format config)
-   ;; for compatibility
-   (:date-formatter config)
-   "MMM do, yyyy"))
+(defonce block-pattern "-")
 
-(defn get-preferred-format
-  [config]
-  (or
-   (when-let [fmt (:preferred-format config)]
-     (keyword (string/lower-case (name fmt))))
-   :markdown))
-
-(defn get-block-pattern
-  [format]
-  (let [format' (keyword format)]
-    (case format'
-      :org
-      "*"
-
-      "-")))
-
-(defn create-config-for-db-graph
-  "Given a new config.edn file string, creates a config.edn for use with only DB graphs"
-  [config]
-  (string/replace config #"(?m)[\s]*;; == FILE GRAPH CONFIG ==(?:.|\n)*?;; == END OF FILE GRAPH CONFIG ==\n?" ""))
+(def unused-in-db-graphs-deprecation
+  "is not used in DB graphs")
 
 (def file-only-config
   "File only config keys that are deprecated in DB graphs along with
@@ -146,8 +128,9 @@
      :property-pages/excludelist
      :srs/learning-fraction
      :srs/initial-interval
-     :whiteboards-directory]
-    (repeat "is not used in DB graphs"))
+     :whiteboards-directory
+     :feature/enable-whiteboards?]
+    (repeat unused-in-db-graphs-deprecation))
    {:preferred-format
     "is not used in DB graphs as there is only markdown mode."
     :property-pages/enabled?

@@ -13,6 +13,18 @@ const config: CapacitorConfig = {
     androidScheme: 'http',
   },
   plugins: {
+    SystemBars: {
+      insetsHandling: 'disable',
+    },
+
+    App: {
+      // Logseq routes back presses through MainActivity -> JS (window.LogseqNative.onNativePop).
+      // Disable @capacitor/app's built-in OnBackPressedCallback so it doesn't intercept the
+      // first edge-back gesture by calling webView.goBack() (which causes a flash and swallows
+      // the event before our handler runs). See android/app/.../MainActivity.java.
+      disableBackButtonHandler: true,
+    },
+
     StatusBar: {
       overlaysWebView: true,
       style: 'Light',
@@ -29,7 +41,6 @@ const config: CapacitorConfig = {
 
     Keyboard: {
       resize: KeyboardResize.None,
-      resizeOnFullScreen: true,
     },
 
     SafeArea: {

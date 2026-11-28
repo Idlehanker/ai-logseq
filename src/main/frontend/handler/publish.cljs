@@ -3,8 +3,7 @@
   (:require [cljs-bean.core :as bean]
             [clojure.string :as string]
             [frontend.config :as config]
-            [frontend.db :as db]
-            [frontend.db.model :as db-model]
+            [frontend.context.i18n :as i18n :refer [t]]
             [frontend.fs :as fs]
             [frontend.handler.notification :as notification]
             [frontend.handler.property :as property-handler]
@@ -16,7 +15,7 @@
             [logseq.db :as ldb]
             [promesa.core :as p]))
 
-(defn- <sha256-hex
+(defn <sha256-hex
   [text]
   (p/let [encoder (js/TextEncoder.)
           data (.encode encoder text)
@@ -29,15 +28,35 @@
 
 (defn- publish-endpoint
   []
-  (str config/PUBLISH-API-BASE "/pages"))
+  (str (config/publish-api-base) "/pages"))
 
-(defn- publish-page-endpoint
-  [graph-uuid page-uuid]
-  (str config/PUBLISH-API-BASE "/pages/" graph-uuid "/" page-uuid))
+(def ^:private published-page-path-re
+  #"(?i)^/pages?/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
+
+(defn- unpublish-endpoint [server published-url]
+  (when (string? published-url)
+    (let [url (js/URL. published-url server)
+          base (string/replace (.-href (js/URL. server)) #"/+$" "")
+          absolute-path (str (.-origin url) (.-pathname url))]
+      (when (string/starts-with? absolute-path (str base "/"))
+        (let [path (subs absolute-path (count base))]
+          (if-let [[_ short-id] (re-matches #"/[ps]/([a-zA-Z0-9_-]+)" path)]
+            (str base "/p/" short-id)
+            (when-let [[_ graph-id page-id] (re-matches published-page-path-re path)]
+              (str base "/pages/" graph-id "/" page-id))))))))
 
 (defn- asset-upload-endpoint
   []
-  (str config/PUBLISH-API-BASE "/assets"))
+  (str (config/publish-api-base) "/assets"))
+
+(defn <get-file-content
+  [repo path]
+  (state/<invoke-db-worker :thread-api/get-file-content repo path))
+
+(defn <get-graph-uuid
+  [repo]
+  (p/let [graph-uuid (state/<invoke-db-worker :thread-api/get-graph-uuid repo)]
+    (some-> graph-uuid str)))
 
 (defn- asset-content-type
   [ext]
@@ -49,6 +68,7 @@
     ("svg") "image/svg+xml"
     ("bmp") "image/bmp"
     ("avif") "image/avif"
+    ("jxl") "image/jxl"
     ("mp4") "video/mp4"
     ("webm") "video/webm"
     ("mov") "video/quicktime"
@@ -195,7 +215,7 @@
                         :headers headers
                         :body blob}))))
 
-(defn- <upload-raw-asset!
+(defn <upload-raw-asset!
   [asset-token asset-meta content-type content]
   (let [headers (cond-> {"content-type" content-type
                          "x-asset-meta" (js/JSON.stringify (clj->js asset-meta))}
@@ -295,7 +315,7 @@
         asset-uuid "publish"]
     (p/let [results (p/all
                      (map (fn [{:keys [path type content-type meta-key asset-name]}]
-                            (p/let [content (db-model/get-file repo path)]
+                            (p/let [content (<get-file-content repo path)]
                               (when (and (string? content) (not (string/blank? content)))
                                 (p/let [checksum (<sha256-hex content)
                                         meta {:graph graph-uuid
@@ -326,7 +346,7 @@
             body (ldb/write-transit-str payload)
             content-hash (<sha256-hex body)
             graph-uuid (or (:graph-uuid payload)
-                           (some-> (ldb/get-graph-rtc-uuid (db/get-db)) str))
+                           (<get-graph-uuid (state/get-current-repo)))
             _ (when-not graph-uuid
                 (throw (ex-info "Missing graph UUID" {:repo (state/get-current-repo)})))
             publish-meta {:graph graph-uuid
@@ -362,16 +382,13 @@
   "Prepares and uploads the publish payload for a page."
   [page & [{:keys [password]}]]
   (let [repo (state/get-current-repo)]
-    (when-let [db* (and repo (db/get-db repo))]
-      (if (and page (:db/id page))
-        (p/let [graph-id (some->
-                          (or (ldb/get-graph-rtc-uuid db*)
-                              (ldb/get-graph-local-uuid db*))
-                          str)
-                payload (state/<invoke-db-worker :thread-api/build-publish-page-payload
-                                                 repo
-                                                 (:db/id page))]
-          (if payload
+    (if (and repo page (:db/id page))
+      (p/let [payload (state/<invoke-db-worker :thread-api/build-publish-page-payload
+                                               repo
+                                               (:db/id page))]
+        (if payload
+          (p/let [graph-id (or (:graph-uuid payload)
+                               (<get-graph-uuid repo))]
             (-> (p/let [_ (<upload-assets! repo graph-id payload)
                         custom-assets (<upload-custom-publish-assets! repo graph-id)]
                   (<post-publish! payload {:password password
@@ -381,10 +398,11 @@
                                   data (bean/->clj json)]
                             (let [short-url (:short_url data)
                                   page-id (str (:block/uuid page))
+                                  api-base (config/publish-api-base)
                                   fallback-url (when (and graph-id page-id)
-                                                 (str config/PUBLISH-API-BASE "/page/" graph-id "/" page-id))
+                                                 (str api-base "/page/" graph-id "/" page-id))
                                   url (or (when short-url
-                                            (str config/PUBLISH-API-BASE short-url))
+                                            (str api-base short-url))
                                           fallback-url)]
                               (when (and url (:db/id page))
                                 (property-handler/set-block-property! (:db/id page)
@@ -393,39 +411,36 @@
                               (when url
                                 (notification/show!
                                  [:div.inline
-                                  [:span "Published to: "]
-                                  [:a {:target "_blank"
-                                       :href url}
-                                   url]]
+                                  (into [:span]
+                                        (i18n/interpolate-rich-text
+                                         (t :publish/published-to)
+                                         [[:a {:target "_blank"
+                                               :href url}
+                                           url]]))]
                                  :success
                                  false))))))
                 (p/catch (fn [error]
                            (js/console.error error)
-                           (notification/show! "Publish failed." :error))))
-            (notification/show! "Publish failed." :error)))
-        (notification/show! "Publish failed: invalid page." :error)))))
+                           (notification/show! (t :publish/publish-error) :error)))))
+          (notification/show! (t :publish/publish-error) :error)))
+      (notification/show! (t :publish/invalid-page-error) :error))))
 
-(defn unpublish-page!
-  [page]
-  (let [token (state/get-auth-id-token)
-        headers (cond-> {}
-                  token (assoc "authorization" (str "Bearer " token)))]
-    (p/let [graph-uuid (some-> (ldb/get-graph-rtc-uuid (db/get-db)) str)
-            page-uuid (some-> (:block/uuid page) str)]
-      (if (and graph-uuid page-uuid)
-        (-> (p/let [resp (js/fetch (publish-page-endpoint graph-uuid page-uuid)
-                                   (clj->js {:method "DELETE"
-                                             :headers headers}))]
-              (if (.-ok resp)
-                (do
-                  (property-handler/remove-block-property! (:db/id page)
-                                                           :logseq.property.publish/published-url)
-                  (notification/show! "Unpublished." :success false))
-                (p/let [body (.text resp)]
-                  (throw (ex-info "Unpublish failed"
-                                  {:status (.-status resp)
-                                   :body body})))))
-            (p/catch (fn [error]
-                       (js/console.error error)
-                       (notification/show! "Unpublish failed." :error))))
-        (notification/show! "Unpublish failed: missing page id." :error)))))
+(defn <unpublish-page! [page-uuid published-url]
+  (let [repo (state/get-current-repo)
+        token (state/get-auth-id-token)
+        endpoint (try (unpublish-endpoint (config/publish-api-base) published-url)
+                      (catch :default _ nil))
+        show-error! #(notification/show! (t :publish/unpublish-error) :error)]
+    (cond
+      (nil? page-uuid) (notification/show! (t :publish/unpublish-missing-page-id) :error)
+      (nil? endpoint) (show-error!)
+      :else
+      (-> (p/let [response (js/fetch endpoint (clj->js {:method "DELETE"
+                                                       :redirect "error"
+                                                       :headers (cond-> {} token (assoc "authorization" (str "Bearer " token)))}))
+                  result (when (.-ok response) (.json response))]
+            (if (and (true? (some-> result (aget "ok"))) (= repo (state/get-current-repo)))
+              (p/let [_ (property-handler/remove-block-property! page-uuid :logseq.property.publish/published-url)]
+                (notification/show! (t :publish/unpublished) :success false))
+              (show-error!)))
+          (p/catch (fn [_] (show-error!)))))))

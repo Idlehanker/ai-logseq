@@ -18,7 +18,7 @@
             [logseq.db.sqlite.util :as sqlite-util]
             [logseq.sdk.assets :as sdk-assets]
             [logseq.sdk.core]
-            [logseq.sdk.experiments]
+            [logseq.sdk.experiments :as exper]
             [logseq.sdk.ui :as sdk-ui]
             [logseq.sdk.utils :as sdk-utils]
             [promesa.core :as p]))
@@ -51,6 +51,7 @@
 (def ^:export unlink_installed_web_plugin api-plugin/unlink_installed_web_plugin)
 (def ^:export unlink_plugin_user_settings api-plugin/unlink_plugin_user_settings)
 (def ^:export register_plugin_slash_command api-plugin/register_plugin_slash_command)
+(def ^:export unregister_plugin_slash_command api-plugin/unregister_plugin_slash_command)
 (def ^:export register_plugin_simple_command api-plugin/register_plugin_simple_command)
 (def ^:export unregister_plugin_simple_command api-plugin/unregister_plugin_simple_command)
 (def ^:export register_search_service api-plugin/register_search_service)
@@ -83,11 +84,14 @@
 (def ^:export clear_right_sidebar_blocks api-app/clear_right_sidebar_blocks)
 (def ^:export push_state api-app/push_state)
 (def ^:export replace_state api-app/replace_state)
+(def ^:export get_current_route api-app/get_current_route)
 
 ;; db
 (def ^:export q api-db/q)
 (def ^:export datascript_query api-db/datascript_query)
 (def ^:export custom_query api-db/custom_query)
+(def ^:export set_file_content api-db/set_file_content)
+(def ^:export get_file_content api-db/get_file_content)
 
 ;; editor
 (def ^:export prepend_block_in_page api-editor/prepend_block_in_page)
@@ -97,6 +101,7 @@
 (def ^:export create_journal_page api-editor/create_journal_page)
 (def ^:export create_page api-editor/create_page)
 (def ^:export delete_page api-editor/delete_page)
+(def ^:export delete_recycled_page_permanently api-editor/delete_recycled_page_permanently)
 (def ^:export download_graph_db api-editor/download_graph_db)
 (def ^:export download_graph_pages api-editor/download_graph_pages)
 (def ^:export edit_block api-editor/edit_block)
@@ -112,6 +117,7 @@
 (def ^:export get_editing_cursor_position api-editor/get_editing_cursor_position)
 (def ^:export get_next_sibling_block api-editor/get_next_sibling_block)
 (def ^:export get_page api-editor/get_page)
+(def ^:export get_today_page api-editor/get_today_page)
 (def ^:export get_page_blocks_tree api-editor/get_page_blocks_tree)
 (def ^:export get_page_linked_references api-editor/get_page_linked_references)
 (def ^:export get_page_properties api-editor/get_page_properties)
@@ -126,6 +132,7 @@
 (def ^:export remove_block api-editor/remove_block)
 (def ^:export remove_block_property api-editor/remove_block_property)
 (def ^:export rename_page api-editor/rename_page)
+(def ^:export restore_page api-editor/restore_page)
 (def ^:export restore_editing_cursor api-editor/restore_editing_cursor)
 (def ^:export save_focused_code_editor_content api-editor/save_focused_code_editor_content)
 (def ^:export select_block api-editor/select_block)
@@ -143,6 +150,7 @@
 (def ^:export make_asset_url sdk-assets/make_url)
 
 ;; experiments
+(def ^:export exper_register_fenced_code_renderer exper/register_fenced_code_renderer)
 (defn ^:export exper_load_scripts
   [pid & scripts]
   (when-let [^js _pl (plugin-handler/get-plugin-inst pid)]
@@ -178,7 +186,9 @@
 ;; search
 (defn ^:export search
   [q' & [opts]]
-  (-> (search-handler/search (state/get-current-repo) q' (if opts (js->clj opts :keywordize-keys true) {}))
+  (-> (search-handler/search
+       (state/get-current-repo) q'
+       (if opts (js->clj opts :keywordize-keys true) {}))
       (p/then #(bean/->js (sdk-utils/normalize-keyword-for-json %)))))
 
 ;; helpers
@@ -210,9 +220,11 @@
 (def ^:export remove_tag_property db-based-api/tag-remove-property)
 (def ^:export set_block_icon db-based-api/set-block-icon)
 (def ^:export remove_block_icon db-based-api/remove-block-icon)
+(def ^:export add_property_value_choices db-based-api/add-property-value-choices)
+(def ^:export set_property_node_tags db-based-api/set-property-node-tags)
 
 ;; Internal db-based CLI APIs
-;; CLI APIs should use ensure-db-graph unless they have a nested check in cli-common-mcp-tools ns
+;; CLI APIs should use ensure-db-graph unless they have a nested graph check.
 (defn- ensure-db-graph
   [f]
   (fn ensure-db-graph-wrapper [& args]
