@@ -330,6 +330,47 @@
                  missing-uuid (conj missing-uuid))))
       (-> result distinct vec))))
 
+(defn- next-error-cause
+  "The next error in the chain.
+
+  `ex-cause` only follows `ex-info`. A native `js/Error` carries `.cause`, which
+  is what a wrapped driver/runtime failure uses, so read both or the chain stops
+  at the wrapper and the useful cause is lost."
+  [error]
+  (let [cause (or (ex-cause error)
+                  (try (.-cause ^js error) (catch :default _ nil)))]
+    (when (and (some? cause) (not (identical? cause error)))
+      cause)))
+
+(defn- error-log-facts
+  "Flatten a transact error chain into plain data.
+
+  The chain is logged instead of the error object so a rejected upload names the
+  failing entity and tx rather than an opaque value. Depth is bounded because a
+  `cause` graph can contain a cycle."
+  [error]
+  (loop [e error
+         acc []
+         remaining 8]
+    (if (and (some? e) (pos? remaining))
+      (recur (next-error-cause e)
+             (conj acc (cond-> {:message (or (ex-message e) (str e))}
+                         (seq (ex-data e)) (assoc :data (ex-data e))))
+             (dec remaining))
+      acc)))
+
+(defn- tx-entry-log-facts
+  "Identity of the batch entry being applied, so a rejection can be traced back
+  to a concrete pending local transaction.
+
+  `tx-data` here is the entry's `:tx`, which is a transit *string* rather than a
+  sequence, so report its payload size instead of counting characters as datoms."
+  [tx-entry tx-data]
+  {:tx-id (:tx-id tx-entry)
+   :outliner-op (:outliner-op tx-entry)
+   :tx-bytes (if (string? tx-data) (count tx-data) nil)
+   :tx-datoms (when (sequential? tx-data) (count tx-data))})
+
 (defn- retryable-tx-error?
   [error]
   (loop [current-error error]
@@ -569,13 +610,27 @@
                         (catch :default error
                           (throw (ex-info "Invalid transaction payload"
                                           {:error :db-sync/invalid-field} error))))
-        tx-data (tx-sanitize/sanitize-tx db
-                                         input-tx-data
-                                         {:drop-missing-retract-ops? (or (= outliner-op :fix)
-                                                                         (contains? delete-outliner-ops outliner-op))
-                                          :drop-ops-targeting-retracted-entities? (contains? delete-outliner-ops
-                                                                                             outliner-op)
-                                          :retract-touched-descendants? (contains? delete-outliner-ops outliner-op)})]
+        tx-data (try
+                  (tx-sanitize/sanitize-tx db
+                                           input-tx-data
+                                           {:drop-missing-retract-ops? (or (= outliner-op :fix)
+                                                                           (contains? delete-outliner-ops outliner-op))
+                                            :drop-ops-targeting-retracted-entities? (contains? delete-outliner-ops
+                                                                                               outliner-op)
+                                            :retract-touched-descendants? (contains? delete-outliner-ops outliner-op)})
+                  (catch :default error
+                    (log/error :db-sync/sanitize-tx-failed
+                               {:tx-id (:tx-id tx-entry)
+                                :outliner-op outliner-op
+                                :input-count (count input-tx-data)
+                                ;; The ops that mention the failing entity, so a
+                                ;; sanitizer bug can be reproduced from the log.
+                                :input-ops (vec (take 20 (filter (fn [item]
+                                                                   (and (vector? item)
+                                                                        (some #(= :logseq.kv/recycle-last-gc-at %) item)))
+                                                                 input-tx-data)))
+                                :error (error-log-facts error)})
+                    (throw error)))]
     {:input-tx-data input-tx-data
      :tx-data tx-data
      :tx-entry tx-entry}))
@@ -663,7 +718,9 @@
                 applied-entry? (try
                                  (boolean (apply-entry tx-entry))
                                  (catch :default e
-                                   (log/error :db-sync/transact-failed e)
+                                   (log/error :db-sync/transact-failed
+                                              (merge (tx-entry-log-facts tx-entry (:tx tx-entry))
+                                                     {:error (error-log-facts e)}))
                                    (let [missing-block-uuids (missing-block-uuids-from-error e)]
                                      (throw (ex-info "tx entry apply failed"
                                                      (cond-> {:type :db-sync/tx-entry-failed
@@ -720,7 +777,13 @@
                    checksum (current-checksum self)
                    {:keys [successful-tx-ids failed-tx-id missing-block-uuids]}
                    (ex-data e)]
-               (log/error :db-sync/transact-failed e)
+               (log/error :db-sync/transact-failed
+                          (merge {:t-before t-before
+                                  :t-after new-t
+                                  :tx-count (count txs)
+                                  :successful-tx-ids successful-tx-ids
+                                  :failed-tx-id failed-tx-id}
+                                 {:error (error-log-facts e)}))
                (when (> new-t current-t)
                  ;; Broadcast once when partial batch writes advanced the graph.
                  (ws/broadcast! self sender {:type "changed" :t new-t}))

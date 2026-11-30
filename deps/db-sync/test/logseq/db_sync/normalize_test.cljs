@@ -412,3 +412,31 @@
                   "\nnormalized=" (pr-str normalized)
                   "\nexpected-count=" (count expected)
                   " actual-count=" (count actual))))))))
+
+(deftest normalize-tx-data-keeps-entity-addressable-after-ident-retract-test
+  (testing "Retracting :db/ident must not break later references in the same tx"
+    (let [kv-ident :logseq.kv/recycle-last-gc-at
+          conn (new-conn)
+          _ (d/transact! conn [{:db/ident kv-ident :kv/value 111}])
+          db @conn
+          eid (:db/id (d/entity db kv-ident))
+          t (inc (:max-tx db))
+          ;; Same shape as the recorded payload: the :db/ident retract is a
+          ;; property datom, so sort-datoms would otherwise emit it first.
+          datoms [(d/datom eid :db/ident kv-ident t false)
+                  (d/datom eid :block/title "Recycle" t true)
+                  (d/datom eid :block/created-at 1 t true)]
+          normalized (db-normalize/normalize-tx-data db db datoms)]
+      (testing "the ident retract is sent after the references"
+        (is (= [:db/retract :db/ident]
+               (let [last-op (last (vec normalized))]
+                 [(first last-op) (nth last-op 2)]))
+            (str "normalized=" (pr-str normalized))))
+      (testing "the tx applies and keeps a single entity with all attributes"
+        (let [db' (:db-after (d/with db normalized))
+              entity (d/entity db' eid)]
+          (is (= "Recycle" (:block/title entity)))
+          (is (= 1 (:block/created-at entity)))
+          (is (= 111 (:kv/value entity)))
+          (is (nil? (:db/ident entity))
+              "the ident retract still takes effect"))))))

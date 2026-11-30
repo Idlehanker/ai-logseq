@@ -156,3 +156,24 @@
       (is (= (:db/id property-value)
              (:db/id (:user.property/cli-http-prop (d/entity @conn (:db/id parent))))))
       (is (some #(= [:db/retractEntity (:db/id property-value)] %) sanitized)))))
+
+(deftest sanitize-tx-survives-ident-retract-then-entity-touch-test
+  (testing "A tx that retracts :db/ident then addresses the entity by that ident
+            must sanitize without :entity-id/missing"
+    (let [kv-ident :logseq.kv/recycle-last-gc-at
+          conn (db-test/create-conn)
+          _ (d/transact! conn [{:db/ident kv-ident :kv/value 111}])
+          db @conn
+          tx-data [[:db/retract kv-ident :db/ident kv-ident 536870922]
+                   [:db/add kv-ident :block/title "Recycle" 536870922]
+                   [:db/add kv-ident :block/uuid (random-uuid) 536870922]]]
+      (testing "raw d/with rejects it, which is what the sync server hit"
+        (is (thrown? cljs.core.ExceptionInfo
+                     (d/with db (vec tx-data)))))
+      (testing "sanitize-tx repairs the ordering and returns a usable tx"
+        (let [sanitized (tx-sanitize/sanitize-tx db tx-data)
+              failure (try (d/with db (vec sanitized)) nil
+                           (catch :default e e))]
+          (is (seq sanitized))
+          (is (nil? failure)
+              (str "normalized tx still fails: " (pr-str failure))))))))

@@ -1902,6 +1902,8 @@
  :sync/pending-asset-uploads "待上传的资源"
  :sync/pending-local-changes "待同步的本地更改"
  :sync/pending-server-changes "待同步的服务器更改"
+ :sync/pull-remote "拉取"
+ :sync/push-local "推送"
  :sync/show-conflicts "显示同步冲突"
  :sync/something-wrong "出了点问题，请重试。"
  :sync/start-sync "开始同步"

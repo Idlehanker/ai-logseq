@@ -142,9 +142,14 @@
                      (.join node-path root relative-path))
 
                    :else
-                   (->> path'
-                        (utils/safe-decode-uri-component)
-                        (.join node-path js/__dirname)))]
+                   ;; shadow-cljs emits module assets under :asset-path
+                   ;; "/static/js" while the packaged app flattens static/ into
+                   ;; the app root, so "/static/x" must resolve to "/x".
+                   (let [path' (utils/safe-decode-uri-component path')
+                         path' (if (string/starts-with? path' "/static/")
+                                 (subs path' (count "/static"))
+                                 path')]
+                     (.join node-path js/__dirname path')))]
 
        (callback #js {:path path'}))))
 

@@ -105,7 +105,7 @@
   [value context]
   (sync-transport/parse-transit fail-fast value context))
 
-(defn- request-pull!
+(defn request-pull!
   [client since]
   (when (and (:ws client) (ws-open? (:ws client)))
     (enqueue-send-task!
@@ -217,6 +217,16 @@
           (sync-apply/rollback-and-mark-failed-txs! repo inflight))
         (reset! (:inflight client) [])
         (broadcast-rtc-state! client)
+        ;; The peer named entities it cannot resolve. Queue their definitions so
+        ;; the retry can succeed instead of failing the same way forever.
+        (when (seq missing-block-uuids)
+          (sync-apply/enqueue-entity-definitions! repo missing-block-uuids))
+        ;; Record the rejection facts before fail-fast so a stalled queue can be
+        ;; diagnosed from the worker log instead of only the UI error.
+        (log/error :db-sync/tx-rejected
+                   (assoc rejected-data
+                          :inflight (vec inflight)
+                          :retryable (:retryable message)))
         (sync-log-state/rtc-log :rtc.log/tx-rejected rejected-data)
         (fail-fast :db-sync/tx-rejected
                    rejected-data)))))
