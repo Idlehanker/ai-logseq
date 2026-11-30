@@ -102,7 +102,9 @@ jobs:
         shell: pwsh
         run: |
           pnpm db-worker-node:bundle
-          opam exec -- pnpm cli:release
+          # opam exec resets PATH, so resolve pnpm before entering the opam env.
+          $pnpm = (Get-Command pnpm).Source
+          opam exec -- $pnpm cli:release
           pnpm desktop:prepare-runtime-js
 
       - name: Build webpack app bundle
