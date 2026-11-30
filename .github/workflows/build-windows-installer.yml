@@ -26,6 +26,7 @@ jobs:
       CLOJURE_VERSION: "1.12.4.1618"
       NODE_VERSION: "24"
       JAVA_VERSION: "21"
+      OCAML_VERSION: "5.1.1"
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v4
@@ -52,6 +53,18 @@ jobs:
         uses: DeLaGuardo/setup-clojure@13.4
         with:
           cli: ${{ env.CLOJURE_VERSION }}
+
+      - name: Set up OCaml
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: ${{ env.OCAML_VERSION }}
+
+      - name: Fetch OCaml deps
+        working-directory: cli
+        run: opam install . --deps-only --with-test --yes
+
+      - name: Fetch CLI pnpm deps
+        run: pnpm --dir cli install --frozen-lockfile --ignore-workspace
 
       - name: Get pnpm store directory
         id: pnpm-store
@@ -89,6 +102,7 @@ jobs:
         shell: pwsh
         run: |
           pnpm db-worker-node:bundle
+          opam exec -- pnpm cli:release
           pnpm desktop:prepare-runtime-js
 
       - name: Build webpack app bundle
