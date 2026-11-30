@@ -79,11 +79,13 @@ nsis:
   uninstallerIcon: icons/logseq.ico
 
 linux:
+  maintainer: Logseq <support@logseq.com>
   artifactName: ${productName}-linux-${arch}-${version}.${ext}
   icon: icons/logseq.png
   category: Office
   target:
     - AppImage
+    - deb
     - zip
   mimeTypes:
     - x-scheme-handler/logseq
