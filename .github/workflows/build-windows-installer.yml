@@ -1,0 +1,142 @@
+name: Build-Windows-Installer
+
+# Builds an unsigned Windows x64 NSIS installer for a given git ref and attaches
+# it to a GitHub Release. Intended for forks that cannot use the signed
+# build-desktop-release workflow, which needs the Logseq code-signing secrets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      git-ref:
+        description: "Git ref to build (branch, tag, or SHA)"
+        required: true
+        default: "master"
+      release-tag:
+        description: "Release tag to upload artifacts to (created if missing)"
+        required: true
+        default: "v2.0.3-patch"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CLOJURE_VERSION: "1.12.4.1618"
+      NODE_VERSION: "24"
+      JAVA_VERSION: "21"
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git-ref }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup clojure
+        uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          cli: ${{ env.CLOJURE_VERSION }}
+
+      - name: Get pnpm store directory
+        id: pnpm-store
+        shell: pwsh
+        run: echo "dir=$(pnpm store path --silent)" >> $env:GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: ${{ runner.os }}-pnpm-
+
+      - name: Cache clojure deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: ${{ runner.os }}-clojure-${{ hashFiles('deps.edn', '**/deps.edn') }}
+          restore-keys: ${{ runner.os }}-clojure-
+
+      - name: Install root dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build static resources
+        shell: pwsh
+        run: pnpm gulp:build
+
+      - name: Compile ClojureScript
+        shell: pwsh
+        run: pnpm cljs:release
+
+      - name: Build desktop runtime JS and CLI
+        shell: pwsh
+        run: |
+          pnpm db-worker-node:bundle
+          pnpm desktop:prepare-runtime-js
+
+      - name: Build webpack app bundle
+        shell: pwsh
+        run: pnpm webpack-app-build
+
+      - name: Install desktop packaging dependencies
+        working-directory: ./static
+        shell: pwsh
+        run: pnpm install --ignore-workspace --no-frozen-lockfile
+
+      - name: Build Windows installer
+        working-directory: ./static
+        shell: pwsh
+        run: pnpm exec electron-builder --config ../resources/electron-builder.yml --win nsis --x64 --publish never
+        env:
+          ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.electron-builder-cache
+
+      - name: Verify installer exists
+        shell: pwsh
+        run: |
+          $app = Get-ChildItem static/dist/*-nsis.exe -ErrorAction SilentlyContinue
+          if (-not $app) { throw "no nsis installer produced" }
+          $app | ForEach-Object { Write-Host "built: $($_.Name) ($($_.Length) bytes)" }
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path builds | Out-Null
+          Copy-Item static/dist/*-nsis.exe builds/ -ErrorAction Stop
+          Get-ChildItem builds | Format-Table Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: logseq-win-x64-installer
+          path: builds/*.exe
+
+      - name: Publish to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release-tag }}
+        run: |
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title $env:TAG --notes "Windows x64 installer for $env:TAG." --prerelease
+          }
+          Get-ChildItem builds/*.exe | ForEach-Object {
+            gh release upload $env:TAG $_.FullName --clobber
+          }
