@@ -78,13 +78,20 @@
       (str id))))
 
 (defn- sort-datoms
-  "Properties first"
+  "Properties first, except a retracted `:db/ident`.
+
+  Datoms are addressed by lookup ref, and `eid->lookup` returns `:db/ident` for
+  entities without a `:block/uuid`. A transaction that retracts that ident and
+  also touches the entity would otherwise apply the retract first and then fail
+  every later reference with `Nothing found for entity id <ident>`, which the
+  sync peer rejects as `:entity-id/missing`. Sending the retract last keeps the
+  entity addressable for the whole transaction."
   [datoms]
   (sort-by
    (fn [item]
      (case (nth item 1)
        :db/ident
-       0
+       (if (false? (nth item 4 nil)) 4 0)
        :db/valueType
        1
        :db/cardinality

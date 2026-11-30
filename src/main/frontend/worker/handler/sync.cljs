@@ -53,6 +53,16 @@
   []
   (db-sync/list-remote-graphs!))
 
+;; Upload pending local changes now.
+(def-thread-api :thread-api/db-sync-push
+  [repo]
+  (db-sync/push-local-changes! repo))
+
+;; Fetch remote changes made since the local cursor.
+(def-thread-api :thread-api/db-sync-pull
+  [repo]
+  (db-sync/pull-remote-changes! repo))
+
 (def-thread-api :thread-api/db-sync-upload-graph
   [repo]
   (db-sync/upload-graph! repo))

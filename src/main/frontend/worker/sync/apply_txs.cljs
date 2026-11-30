@@ -551,6 +551,18 @@
   (or (and (integer? value) (neg? value))
       (string? value)))
 
+(def ^:private ref-attr-key
+  "Attributes whose string values are entity references rather than plain text.
+  A string value on one of these must resolve to an entity on the peer."
+  #{:block/parent :block/page :block/refs :block/tags :block/link
+    :logseq.property/created-from-property :logseq.property/created-by-ref
+    :logseq.property.class/extends :logseq.property.class/properties
+    :logseq.property/asset :logseq.property/view-for
+    :logseq.property.history/block :logseq.property.recycle/original-parent
+    :logseq.property.recycle/original-page})
+
+(declare ref-attr?)
+
 (defn- cardinality-many-attr?
   [db attr]
   (= :db.cardinality/many
@@ -662,6 +674,137 @@
         {:chunk chunk
          :next-index total}))))
 
+(defn- wire-ref->eid
+  "Resolve a normalized (wire-format) reference back to an eid in `db`.
+
+  Normalized refs are either a uuid string or `\"~:<ident>\"`, both of which
+  `eid->tempid` can produce."
+  [db v]
+  (when (string? v)
+    (cond
+      ;; Transit writes uuids as "~u<uuid>" and idents as "~:<ident>"; plain
+      ;; uuid strings also occur in older payloads.
+      (string/starts-with? v "~u")
+      (some-> (d/entity db [:block/uuid (uuid (subs v 2))]) :db/id)
+
+      (common-util/uuid-string? v)
+      (some-> (d/entity db [:block/uuid (uuid v)]) :db/id)
+
+      (string/starts-with? v "~:")
+      (some-> (d/entity db (keyword (subs v 2))) :db/id)
+
+      :else nil)))
+
+(defn- wire-entity-definitions
+  "Definition datoms (wire format) for entities referenced by `tx-data` that the
+  batch never defines.
+
+  Applies to already-persisted payloads too: those were normalized before the
+  enqueue-time closure existed, so they can still reference entities the peer has
+  never seen. Re-emitting the definitions here repairs them on the way out."
+  [db tx-data]
+  (let [defined (into #{}
+                      (keep (fn [item]
+                              (when (and (vector? item)
+                                         (= :db/add (first item))
+                                         (contains? #{:block/uuid :db/ident} (nth item 2 nil)))
+                                (str (nth item 3))))
+                            tx-data))
+        ;; Entities this batch touches but whose block-level definition is
+        ;; incomplete. A block that reaches the peer without :block/parent and
+        ;; :block/page fails validation, so send the whole definition.
+        ;; Entities the batch touches OR references. A referenced entity that the
+        ;; peer has never seen is just as fatal: the lookup ref in the payload
+        ;; cannot resolve, so its definition must travel too.
+        touched-eids (->> tx-data
+                          (keep (fn [item]
+                                  (when (and (vector? item)
+                                             (contains? #{:db/add :db/retract} (first item)))
+                                    (let [[_op e a v] item]
+                                      (or (wire-ref->eid db e)
+                                          (when (and (or (ref-attr? db a)
+                                                         (contains? ref-attr-key a))
+                                                     (string? v))
+                                            (wire-ref->eid db v)))))))
+                          distinct)
+        ;; Required block attrs the batch itself does not carry for an entity.
+        ;; A block whose create-tx never reached the peer is otherwise created
+        ;; partially by this update tx and then fails validation.
+        attrs-in-batch (reduce (fn [m item]
+                                 (if (and (vector? item) (<= 4 (count item)))
+                                   (let [[_op e a] item]
+                                     (update m e (fnil conj #{}) a))
+                                   m))
+                               {} tx-data)
+        required-attrs #{:block/parent :block/page}
+        incomplete? (fn [eid]
+                      (let [entity (d/entity db eid)
+                            e (if-let [u (:block/uuid entity)] (str u) nil)
+                            present (get attrs-in-batch e #{})
+                            ;; Pages carry :block/name and their own tag/page
+                            ;; attrs; they must not require :block/parent.
+                            page? (or (:block/name entity)
+                                      (:db/ident entity))
+                            required (if page? #{:block/title} required-attrs)]
+                        (and entity
+                             e
+                             (or (:block/title entity) (:block/name entity))
+                             (seq (remove present required)))))
+        ;; Referenced-but-undefined entities must ship too, even when they are
+        ;; complete locally: the peer cannot resolve a lookup ref it never saw.
+        referenced-eids (->> tx-data
+                             (keep (fn [item]
+                                     (when (and (vector? item) (<= 4 (count item)))
+                                       (let [[_op _e a v] item]
+                                         (when (and (or (ref-attr? db a)
+                                                        (contains? ref-attr-key a))
+                                                    (string? v)
+                                                    (not (contains? defined (str v))))
+                                           (wire-ref->eid db v))))))
+                             distinct)
+        missing-eids (distinct (concat (filter incomplete? touched-eids)
+                                       referenced-eids))
+        defs (->> missing-eids
+                  (mapcat (fn [eid]
+                            (let [entity (d/entity db eid)]
+                              (concat
+                               (when-let [u (:block/uuid entity)]
+                                 [[:db/add (str u) :block/uuid u]])
+                               (when-let [i (:db/ident entity)]
+                                 [[:db/add (str "~" i) :db/ident i]])
+                               (->> (d/datoms db :eavt eid)
+                                    (keep (fn [dt]
+                                            (let [a (:a dt) v (:v dt)
+                                                  e (if-let [u (:block/uuid entity)]
+                                                      (str u)
+                                                      (str "~" (:db/ident entity)))]
+                                              (when-not (or (= a :block/uuid)
+                                                            (= a :db/ident))
+                                                ;; Refs must be sent as wire-format
+                                                ;; lookup strings, not dropped:
+                                                ;; :block/parent and :block/page are
+                                                ;; exactly what the peer validates.
+                                                (cond
+                                                  (and (integer? v) (ref-attr? db a))
+                                                  ;; Lookup-ref form, matching
+                                                  ;; eid->lookup: a bare string is
+                                                  ;; read as a tempid.
+                                                  ;; A bare string is read as a
+                                                  ;; tempid; use a lookup ref so
+                                                  ;; the peer resolves an existing
+                                                  ;; entity instead.
+                                                  (when-let [target (d/entity db v)]
+                                                    (when-let [lookup (or (when-let [u (:block/uuid target)]
+                                                                            [:block/uuid u])
+                                                                          (when-let [i (:db/ident target)]
+                                                                            [:db/ident i]))]
+                                                      [:db/add e a lookup]))
+
+                                                  :else
+                                                  [:db/add e a v]))))))))))
+                  vec)]
+    defs))
+
 (defn prepare-upload-tx-entries
   ([conn pending]
    (prepare-upload-tx-entries nil conn pending))
@@ -680,7 +823,19 @@
                                {:tx-id tx-id
                                 :outliner-op outliner-op
                                 :reason :empty-tx-data})))
-         tx-entries (filterv (comp seq :tx-data) entries)]
+         tx-entries (filterv (comp seq :tx-data) entries)
+         ;; Already-persisted payloads were normalized before the enqueue-time
+         ;; closure existed; repair them on the way out too.
+         tx-entries (if-let [db (some-> conn deref)]
+                      (let [all-datoms (vec (mapcat :tx-data tx-entries))
+                            defs (wire-entity-definitions db all-datoms)]
+                        (if (seq defs)
+                          (do (log/info :db-sync/repair-entity-definitions
+                                        {:repo repo :definition-count (count defs)})
+                              (into [{:tx-id (random-uuid) :outliner-op nil :tx-data defs}]
+                                    tx-entries))
+                          tx-entries))
+                      tx-entries)]
      {:tx-entries (if repo
                     (cap-upload-request-tx-entries repo (some-> conn deref) tx-entries)
                     tx-entries)
@@ -1937,9 +2092,138 @@
   [repo client tx-data]
   (apply-remote-txs! repo client [{:tx-data tx-data}]))
 
+(defn- entity-definition-tx-data
+  "Datoms defining the entities `tx-data` references but does not create.
+
+  `normalize-tx-data` turns a ref value into a lookup ref (`[:block/uuid …]` or
+  the entity's `:db/ident`). If the referenced entity was created locally and
+  never uploaded — user classes are a common case — the peer cannot resolve that
+  lookup ref, drops the datom, and the referencing block ends up without the
+  required `:block/parent`/`:block/page`, so the whole batch is rejected.
+
+  Prepending the definitions keeps the reference resolvable. This runs on the
+  raw report (numeric eids) because the normalized form has already replaced the
+  eids with lookup refs."
+  [db-before db-after tx-data]
+  (let [tx (when (seq tx-data) (:max-tx db-after))
+        ;; tx-data holds datascript Datoms, not vectors.
+        datoms (map (fn [d] {:e (:e d) :a (:a d) :v (:v d) :added (:added d)}) tx-data)
+        created (into #{}
+                      (comp (filter #(and (:added %)
+                                          (contains? #{:block/uuid :db/ident} (:a %))))
+                            (map :e))
+                      datoms)
+        refs (into #{}
+                   (keep (fn [{:keys [a v]}]
+                           (when (and (integer? v)
+                                      (pos? v)
+                                      (or (ref-attr? db-after a)
+                                          (contains? ref-attr-key a))
+                                      (not (contains? created v)))
+                             v)))
+                   datoms)
+        referenced-eids (->> refs
+                             (filter (fn [eid] (some? (d/entity db-after eid))))
+                             distinct)
+        defs (->> referenced-eids
+                  (mapcat (fn [eid]
+                            (let [entity (d/entity db-after eid)]
+                              (concat
+                               (when-let [u (:block/uuid entity)]
+                                 [(d/datom eid :block/uuid u tx true)])
+                               (when-let [i (:db/ident entity)]
+                                 [(d/datom eid :db/ident i tx true)])
+                               (->> (d/datoms db-after :eavt eid)
+                                    (keep (fn [dt]
+                                            (let [a (:a dt) v (:v dt)]
+                                              (when-not (or (= a :block/uuid)
+                                                            (= a :db/ident)
+                                                            (and (integer? v)
+                                                                 (ref-attr? db-after a)))
+                                                (d/datom eid a v tx true))))))))))
+                  vec)]
+    defs))
+
+(defn enqueue-entity-definitions!
+  "Queue definition datoms for entities identified by `uuids`.
+
+  Called when the peer reports `missing-block-uuids`: those entities exist
+  locally but were never uploaded, so every tx referencing them is rejected.
+  Sending their definitions first makes later references resolvable."
+  [repo uuids]
+  (when (seq uuids)
+    (when-let [conn (worker-state/get-datascript-conn repo)]
+      (let [db @conn
+            eids (keep (fn [u]
+                         (some-> (d/entity db [:block/uuid u]) :db/id))
+                       (distinct uuids))
+            ;; Wire-format vectors addressed by a negative tempid. A lookup ref
+            ;; ([:block/uuid …]) cannot be used here: the peer does not have the
+            ;; entity yet, so it must be created, not referenced.
+            tx-data (vec (mapcat (fn [eid]
+                                   (let [entity (d/entity db eid)
+                                         ;; Negative integer tempid: datascript
+                                         ;; creates a new entity for it.
+                                         tempid (- (inc (hash (str (:block/uuid entity)))))]
+                                     (concat
+                                      (when-let [u (:block/uuid entity)]
+                                        [[:db/add tempid :block/uuid u]])
+                                      (when-let [i (:db/ident entity)]
+                                        [[:db/add tempid :db/ident i]])
+                                      (->> (d/datoms db :eavt eid)
+                                           (keep (fn [dt]
+                                                   (let [a (:a dt) v (:v dt)]
+                                                     (when-not (or (= a :block/uuid)
+                                                                   (= a :db/ident)
+                                                                   (and (integer? v)
+                                                                        (ref-attr? db a)))
+                                                       [:db/add tempid a v])))))))) 
+                                 eids))]
+        (when (and (seq eids) (seq tx-data))
+          (log/info :db-sync/enqueue-missing-entity-definitions
+                    {:repo repo :entities (count eids) :datoms (count tx-data)})
+          ;; Persisted directly with an early `created_at` so it is uploaded
+          ;; BEFORE the transactions that reference the entity: upload order is
+          ;; created_at asc, and the failing batch was queued long ago.
+          (let [tx-id (random-uuid)]
+            (log/info :db-sync/definition-persist-attempt
+                      {:repo repo :has-store (some? (client-ops-conn repo))
+                       :tx-id (str tx-id) :datoms (count tx-data)})
+            (try
+             (client-op/upsert-local-tx-entry!
+             repo
+             {:tx-id tx-id
+              :created-at 0
+              :pending? true
+              :failed? false
+              :outliner-op :fix
+              :forward-outliner-ops []
+              :inverse-outliner-ops []
+              :inferred-outliner-ops? false
+              :normalized-tx-data tx-data
+              :reversed-tx-data []})
+             (catch :default e
+               (log/error :db-sync/definition-queue-failed
+                          {:repo repo :error (str e) :data (pr-str (ex-data e))})))
+            (log/info :db-sync/definition-queued
+                      {:repo repo :tx-id (str tx-id) :created-at 0
+                       :datoms (count tx-data)})
+            (client-op/adjust-pending-local-tx-count! repo 1)
+            (when-let [client (current-client repo)]
+              (broadcast-rtc-state! client)
+              ;; Upload immediately: the reject handler fails fast right after
+              ;; this, which tears the socket down before the normal flush.
+              (enqueue-flush-pending! repo client))))))))
+
 (defn- enqueue-local-tx-aux
   [repo {:keys [tx-data db-after db-before] :as tx-report}]
-  (let [normalized (normalize-tx-data db-after db-before tx-data)
+  (let [;; Definitions first: normalize turns refs into lookup refs, so the peer
+        ;; must already know the referenced entities. They are normalized
+        ;; separately because they are plain vectors while tx-data holds Datoms,
+        ;; and normalize/reverse only accept one shape at a time.
+        defs (entity-definition-tx-data db-before db-after tx-data)
+        normalized (normalize-tx-data db-after db-before
+                                     (into (vec defs) (vec tx-data)))
         reversed-datoms (reverse-tx-data db-before db-after tx-data)]
     ;; (prn :debug :reversed-datoms reversed-datoms)
     ;; (prn :debug :enqueue-local-tx :tx-data)

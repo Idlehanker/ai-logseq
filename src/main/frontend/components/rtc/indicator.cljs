@@ -14,7 +14,8 @@
             [logseq.shui.hooks :as hooks]
             [logseq.shui.ui :as shui]
             [promesa.core :as p]
-            [io.factorhouse.hsx.core :as hsx]))
+            [io.factorhouse.hsx.core :as hsx]
+            [lambdaisland.glogi :as log]))
 
 (comment
   (def rtc-state-schema
@@ -247,7 +248,27 @@
                       :on-click (fn []
                                   (rtc-handler/<rtc-start! (state/get-current-repo)
                                                            {:stop-before-start? true}))}
-                     (t :sync/start-sync))])]))
+                     (t :sync/start-sync))])
+     ;; Manual sync controls: push uploads pending local changes, pull fetches
+     ;; everything after the local cursor.
+     (when (= rtc-state :open)
+       [:div.mt-4.flex.gap-2
+        (shui/button {:variant :default
+                      :size :sm
+                      :on-click (fn []
+                                  (p/catch (rtc-handler/<rtc-push! (state/get-current-repo))
+                                           (fn [error]
+                                             (log/error :db-sync/manual-push-failed {:error error})
+                                             (shui/toast! (t :sync/something-wrong) :error))))}
+                     (t :sync/push-local))
+        (shui/button {:variant :ghost
+                      :size :sm
+                      :on-click (fn []
+                                  (p/catch (rtc-handler/<rtc-pull! (state/get-current-repo))
+                                           (fn [error]
+                                             (log/error :db-sync/manual-pull-failed {:error error})
+                                             (shui/toast! (t :sync/something-wrong) :error))))}
+                     (t :sync/pull-remote))])]))
 
 (hsx/defc indicator
   []

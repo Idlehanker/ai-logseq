@@ -468,6 +468,31 @@
       :fail-fast-f fail-fast}))
   (p/resolved nil))
 
+(defn push-local-changes!
+  "Upload pending local changes now.
+
+  Returns `{:pushed? bool :pending-count n}` so the UI can report what happened."
+  [repo]
+  (if-let [client (current-client repo)]
+    (let [pending (or (client-op/get-pending-local-tx-count repo) 0)]
+      (if (pos? pending)
+        (do (sync-apply/enqueue-flush-pending! repo client)
+            {:pushed? true :pending-count pending})
+        {:pushed? false :pending-count 0}))
+    {:pushed? false :pending-count 0 :reason :not-connected}))
+
+(defn pull-remote-changes!
+  "Ask the server for everything after the local cursor.
+
+  Returns `{:pulled? bool :since n :remote-tx n}`."
+  [repo]
+  (if-let [client (current-client repo)]
+    (let [local-tx (client-op/get-local-tx repo)
+          remote-tx (get @sync-apply/*repo->latest-remote-tx repo)]
+      (sync-handle-message/request-pull! client local-tx)
+      {:pulled? true :since local-tx :remote-tx remote-tx})
+    {:pulled? false :reason :not-connected}))
+
 (defn rehydrate-large-titles-from-db!
   [repo graph-id]
   (sync-apply/rehydrate-large-titles-from-db! repo graph-id))

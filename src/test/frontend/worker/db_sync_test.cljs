@@ -802,14 +802,16 @@
                                server-conn {:tx (sqlite-util/write-transit-str tx-data)
                                             :outliner-op outliner-op})
                               (catch :default e (ex-message e))))))
-            ;; the page itself stays divergent (server missing :block/title),
-            ;; everything else converges
+            ;; Convergence is complete: the upload now carries the definitions
+            ;; of the entities it references, so the page's missing :block/title
+            ;; is repaired on the server instead of staying divergent.
             (let [local-datoms (set (d/datoms @conn :eavt))
                   server-datoms (set (d/datoms @server-conn :eavt))]
               (is (= #{} (set/difference server-datoms local-datoms)))
-              (is (= #{[(:db/id server-page) :block/title "page 1"]}
-                     (set (map (juxt :e :a :v)
-                               (set/difference local-datoms server-datoms))))))))))))
+              (is (= #{} (set (map (juxt :e :a :v)
+                                   (set/difference local-datoms server-datoms))))
+                  "local and server converge")))
+          (is (= "page 1" (:block/title (d/entity @server-conn (:db/id server-page))))))))))
 
 (deftest stamps-on-missing-entities-are-dropped-test
   (testing "sanitize-tx drops raw-eid stamp ops on entities the server doesn't
@@ -2258,7 +2260,16 @@
               (is (= [] @(:inflight client)))
               (is (= 0 (aget failed-ent "pending")))
               (is (= 1 (aget failed-ent "failed")))
-              (is (empty? tx-entries)))))))))
+              ;; The rejected tx is gone, but the peer named a missing entity, so
+              ;; its definition is queued for the retry.
+              (is (= [missing-uuid]
+                     (mapcat (fn [{:keys [tx-data]}]
+                               (keep (fn [d]
+                                       (when (and (vector? d)
+                                                  (= :block/uuid (nth d 2 nil)))
+                                         (nth d 3)))
+                                     tx-data))
+                             tx-entries))))))))))
 
 (deftest tx-reject-stale-keeps-inflight-op-pending-test
   (testing "stale tx/reject should keep inflight ops pending for retry"
@@ -8613,3 +8624,39 @@
               (is (not= template-3-uuid redone-ref-uuid)))
             (finally
               (reset! undo-redo/*apply-history-action! prev-apply-action))))))))
+
+(deftest enqueue-includes-reference-entity-definitions-test
+  (testing "Enqueueing a tx that references an entity the peer never saw must
+            carry that entity's definition"
+    (let [{:keys [conn client-ops-conn]} (setup-parent-child)
+          class-uuid (random-uuid)
+          class-ident :user.class/Agents-test
+          _ (d/transact! conn [{:block/uuid class-uuid
+                                :db/ident class-ident
+                                :block/name "agents-test"
+                                :block/title "Agents test"
+                                :block/tags :logseq.class/Tag
+                                :logseq.property.class/extends :logseq.class/Root}])
+          class-eid (:db/id (d/entity @conn [:block/uuid class-uuid]))
+          blk-uuid (random-uuid)
+          rep (d/transact! conn [{:block/uuid blk-uuid
+                                  :block/title "child of class"
+                                  :block/parent class-eid
+                                  :block/page class-eid
+                                  :block/order "a0"}])]
+      (with-datascript-conns conn client-ops-conn
+        (fn []
+          (#'sync-apply/enqueue-local-tx-aux test-repo rep)
+          (let [entries (sync-apply/pending-txs test-repo)
+                all-datoms (vec (mapcat :tx entries))
+                defines-class? (boolean
+                                (some (fn [item]
+                                        (and (vector? item)
+                                             (= :db/add (first item))
+                                             (= :db/ident (nth item 2 nil))
+                                             (= class-ident (nth item 3))))
+                                      all-datoms))]
+            (is (seq entries))
+            (is defines-class?
+                (str "expected a definition for " class-ident
+                     "; got " (pr-str (mapv (comp count :tx) entries))))))))))

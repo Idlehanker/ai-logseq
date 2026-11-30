@@ -217,13 +217,33 @@
   [entity]
   (or (ldb/page? entity) (:block/name entity) (:db/ident entity)))
 
+(defn- retracted-ident-op?
+  "A `[:db/retract e :db/ident <ident>]` op addressing the entity by that ident."
+  [item]
+  (and (vector? item)
+       (= :db/retract (first item))
+       (= :db/ident (nth item 2 nil))
+       (keyword? (second item))))
+
+(defn- with-ident-retracts-last
+  "Move ident retracts to the end of `tx-data`.
+
+  `d/with` applies ops in order and resolves lookup refs against the db state at
+  that point, so an entity addressed by ident stops resolving once its `:db/ident`
+  is retracted. A tx that retracts the ident and then touches the same entity (for
+  example the Recycle kv entity) would otherwise fail with `:entity-id/missing`
+  while the preview is computed."
+  [tx-data]
+  (let [{retracts true others false} (group-by retracted-ident-op? tx-data)]
+    (into (vec others) retracts)))
+
 (defn- derive-block-page-fixups
   "Derives `:block/page` for changed blocks and their descendants from the
    final parent hierarchy. The immutable preview resolves tempids and retracts;
    corrections are appended to the same transaction and journal entry."
   [db tx-data]
   (when (some hierarchy-op? tx-data)
-    (let [{:keys [db-after tx-data]} (d/with db tx-data)
+    (let [{:keys [db-after tx-data]} (d/with db (with-ident-retracts-last tx-data))
           roots (into #{} (keep #(when (contains? #{:block/parent :block/page} (:a %))
                                   (:e %))) tx-data)
           affected (loop [todo (vec roots) seen #{}]
@@ -302,5 +322,8 @@
                           (not retract-touched-descendants?)
                           (set/union touched-eids))
          missing-retract-eids (sort (set/difference descendant-retract-eids preserved-eids))
-         tx-data* (into tx-data* (map (fn [eid] [:db/retractEntity eid]) missing-retract-eids))]
-     (into tx-data* (derive-block-page-fixups db tx-data*)))))
+         tx-data* (into tx-data* (map (fn [eid] [:db/retractEntity eid]) missing-retract-eids))
+         tx-data* (into tx-data* (derive-block-page-fixups db tx-data*))]
+     ;; The returned tx is applied in order by the peer, so an ident retract must
+     ;; still come last here even though the preview above already accounts for it.
+     (with-ident-retracts-last tx-data*))))

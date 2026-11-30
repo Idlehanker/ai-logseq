@@ -1902,6 +1902,8 @@
  :sync/pending-asset-uploads "pending asset uploads"
  :sync/pending-local-changes "pending local changes"
  :sync/pending-server-changes "pending server changes"
+ :sync/pull-remote "Pull"
+ :sync/push-local "Push"
  :sync/show-conflicts "Show sync conflicts"
  :sync/something-wrong "Something wrong, please try again."
  :sync/start-sync "Start sync"

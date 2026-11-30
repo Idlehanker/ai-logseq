@@ -238,6 +238,22 @@
                                        :remote-graphs-loading? (:rtc/loading-graphs? (state/get-state))})
         (<rtc-stop!)))))
 
+(defn <rtc-push!
+  "Upload pending local changes now."
+  [repo]
+  (p/let [_ (<wait-for-db-worker-ready!)
+            result (state/<invoke-db-worker :thread-api/db-sync-push repo)]
+    (log/info :db-sync/push result)
+    result))
+
+(defn <rtc-pull!
+  "Fetch remote changes made since the local cursor."
+  [repo]
+  (p/let [_ (<wait-for-db-worker-ready!)
+            result (state/<invoke-db-worker :thread-api/db-sync-pull repo)]
+    (log/info :db-sync/pull result)
+    result))
+
 (defonce ^:private debounced-update-presence
   (util/debounce
    (fn [editing-block-uuid]
