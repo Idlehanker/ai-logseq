@@ -127,6 +127,13 @@ jobs:
     runs-on: windows-latest
     needs: [build-static]
     steps:
+      # static/package.json links @logseq/graph-lifecycle from ../deps, so the
+      # source tree must exist next to the downloaded payload.
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git-ref }}
+
       - name: Download static payload
         uses: actions/download-artifact@v4
         with:
