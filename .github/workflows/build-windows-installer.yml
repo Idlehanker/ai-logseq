@@ -3,6 +3,9 @@ name: Build-Windows-Installer
 # Builds an unsigned Windows x64 NSIS installer for a given git ref and attaches
 # it to a GitHub Release. Intended for forks that cannot use the signed
 # build-desktop-release workflow, which needs the Logseq code-signing secrets.
+#
+# The static payload is built on Linux because cli:release shells out through
+# `sh` and dune, which the Windows runner does not provide.
 
 on:
   workflow_dispatch:
@@ -19,14 +22,15 @@ on:
 permissions:
   contents: write
 
+env:
+  CLOJURE_VERSION: "1.12.4.1618"
+  NODE_VERSION: "24"
+  JAVA_VERSION: "21"
+  OCAML_VERSION: "5.1.1"
+
 jobs:
-  build-windows:
-    runs-on: windows-latest
-    env:
-      CLOJURE_VERSION: "1.12.4.1618"
-      NODE_VERSION: "24"
-      JAVA_VERSION: "21"
-      OCAML_VERSION: "5.1.1"
+  build-static:
+    runs-on: ubuntu-22.04
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v4
@@ -50,7 +54,7 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
 
       - name: Setup clojure
-        uses: DeLaGuardo/setup-clojure@13.4
+        uses: DeLaGuardo/setup-clojure@13.5
         with:
           cli: ${{ env.CLOJURE_VERSION }}
 
@@ -68,8 +72,7 @@ jobs:
 
       - name: Get pnpm store directory
         id: pnpm-store
-        shell: pwsh
-        run: echo "dir=$(pnpm store path --silent)" >> $env:GITHUB_OUTPUT
+        run: echo "dir=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
 
       - name: Cache pnpm store
         uses: actions/cache@v4
@@ -91,42 +94,68 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build static resources
-        shell: pwsh
         run: pnpm gulp:build
 
       - name: Compile ClojureScript
-        shell: pwsh
         run: pnpm cljs:release
 
       - name: Build desktop runtime JS and CLI
-        shell: pwsh
         run: |
           pnpm db-worker-node:bundle
-          # opam exec resets PATH, so resolve pnpm before entering the opam env.
-          $pnpm = (Get-Command pnpm).Source
-          opam exec -- $pnpm cli:release
+          opam exec -- pnpm cli:release
           pnpm desktop:prepare-runtime-js
 
       - name: Build webpack app bundle
-        shell: pwsh
         run: pnpm webpack-app-build
+
+      - name: Verify staged CLI bundle
+        run: |
+          test -f static/logseq-cli.js || {
+            echo "static/logseq-cli.js missing after cli:release" >&2
+            exit 1
+          }
+          ls -la static/logseq-cli.js static/js/logseq-cli.js
+
+      - name: Upload static payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: static
+          path: static
+          retention-days: 3
+
+  build-windows:
+    runs-on: windows-latest
+    needs: [build-static]
+    steps:
+      - name: Download static payload
+        uses: actions/download-artifact@v4
+        with:
+          name: static
+          path: static
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
 
       - name: Install desktop packaging dependencies
         working-directory: ./static
-        shell: pwsh
         run: pnpm install --ignore-workspace --no-frozen-lockfile
 
       - name: Build Windows installer
         working-directory: ./static
         shell: pwsh
         run: pnpm exec electron-builder --config ../resources/electron-builder.yml --win nsis --x64 --publish never
-        env:
-          ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.electron-builder-cache
 
       - name: Verify installer exists
         shell: pwsh
         run: |
-          $app = Get-ChildItem static/dist/*-nsis.exe -ErrorAction SilentlyContinue
+          $app = Get-ChildItem dist/*-nsis.exe -ErrorAction SilentlyContinue
           if (-not $app) { throw "no nsis installer produced" }
           $app | ForEach-Object { Write-Host "built: $($_.Name) ($($_.Length) bytes)" }
 
@@ -134,7 +163,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path builds | Out-Null
-          Copy-Item static/dist/*-nsis.exe builds/ -ErrorAction Stop
+          Copy-Item dist/*-nsis.exe builds/ -ErrorAction Stop
           Get-ChildItem builds | Format-Table Name, Length
 
       - name: Upload build artifact
