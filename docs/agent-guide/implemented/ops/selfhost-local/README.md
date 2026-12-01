@@ -67,6 +67,33 @@ These were learned by hitting them, not assumed.
   as root causes `EACCES /app/data/...`; fix with
   `docker run --rm --user 0:0 -v sync_sync_data:/data --entrypoint sh <image> -c "chown -R 999:999 /data"`.
 
+## `compose.yaml` — reconstructed, not recovered
+
+[`compose.yaml`](compose.yaml) is a **new** file, rebuilt from the live
+container's inspected state so that a Compose workflow exists at all. It is not
+the deleted clone's compose file, which described a different deployment (GHCR
+image, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`) and would have
+replaced the working service with a read-only upstream container.
+
+Two names in it are load-bearing and must not be "tidied":
+
+| Setting | Why |
+| --- | --- |
+| `name: sync` | Compose names a volume `<project>_<key>`, so project `sync` plus key `sync_data` yields the existing volume `sync_sync_data`. Any other project name creates an empty volume and the service starts with no graphs. |
+| `container_name: logseq-selfhost-sync` | Without it Compose names the container `sync-sync-1`, which no runbook, backup script or command in this repo refers to. |
+
+Verified against the live container: image, restart policy, both port bindings,
+log rotation, `read_only` off, and the volume resolving to `sync_sync_data`
+rather than a new one.
+
+```bash
+docker compose -f compose.yaml config   # inspect the resolved configuration
+docker compose -f compose.yaml up -d    # recreate from this file
+```
+
+To go back to the flag-based form, use the `docker run` command in
+[`../2026-12-01-db-sync-docker-operations.md`](../2026-12-01-db-sync-docker-operations.md).
+
 ## Not archived: compose port bindings
 
 `~/logseq-selfhost/images/sync/docker-compose.yml` carried an uncommitted
