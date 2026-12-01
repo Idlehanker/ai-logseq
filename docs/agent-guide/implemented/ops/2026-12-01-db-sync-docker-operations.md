@@ -17,14 +17,15 @@ stack is involved.
 3. [Daily checks](#daily-checks)
 4. [Restart, recreate, and stop](#restart-recreate-and-stop)
 5. [Rebuilding the image](#rebuilding-the-image)
-6. [Inspecting data](#inspecting-data)
-7. [Backup and restore](#backup-and-restore)
-8. [Playbook: sync is stuck or another device shows an empty graph](#playbook-sync-is-stuck-or-another-device-shows-an-empty-graph)
-9. [Playbook: full graph re-upload](#playbook-full-graph-re-upload)
-10. [Playbook: remove a graph from the server](#playbook-remove-a-graph-from-the-server)
-11. [Playbook: volume permission denied](#playbook-volume-permission-denied)
-12. [Failure signatures](#failure-signatures)
-13. [Quick reference](#quick-reference)
+6. [Where the volume data physically lives](#where-the-volume-data-physically-lives)
+7. [Inspecting data](#inspecting-data)
+8. [Backup and restore](#backup-and-restore)
+9. [Playbook: sync is stuck or another device shows an empty graph](#playbook-sync-is-stuck-or-another-device-shows-an-empty-graph)
+10. [Playbook: full graph re-upload](#playbook-full-graph-re-upload)
+11. [Playbook: remove a graph from the server](#playbook-remove-a-graph-from-the-server)
+12. [Playbook: volume permission denied](#playbook-volume-permission-denied)
+13. [Failure signatures](#failure-signatures)
+14. [Quick reference](#quick-reference)
 
 ## Where the code lives
 
@@ -191,6 +192,100 @@ Then recreate the container from the new image.
 | `--pull=false` | Docker Hub metadata requests time out on this network |
 | Clean stale context files | the context is the whole checkout, so leftover probe files under `deps/db-sync/worker/dist` end up in the image; keep them in `.dockerignore` |
 | Verify checksum after building | proves the deployed image actually carries the intended code |
+
+## Where the volume data physically lives
+
+The volume argument names a Docker volume, not a host directory, and the name in
+a compose file is not necessarily the volume's real name. Know the whole chain
+before moving, copying, or deleting anything.
+
+### The chain
+
+```
+compose.yaml      - sync_data:/app/data
+                        |
+compose resolves  key sync_data  ->  volume sync_sync_data
+                        |
+Docker volume     Driver=local, Mountpoint=/var/lib/docker/volumes/sync_sync_data/_data
+                        |
+host disk         /dev/sda2  (same partition as /)
+```
+
+**Real host path:**
+
+```
+/var/lib/docker/volumes/sync_sync_data/_data
+```
+
+`sync_data` in the compose file is only a **key**. Compose names volumes
+`<project>_<key>`, so project `sync` plus key `sync_data` produces
+`sync_sync_data`. That is why the argument and the on-disk directory differ.
+
+### Prove it rather than assume it
+
+Read the mountpoint from Docker:
+
+```bash
+docker volume inspect sync_sync_data --format '{{.Mountpoint}}'
+docker info --format 'DockerRootDir={{.DockerRootDir}} Driver={{.Driver}}'
+```
+
+Confirm the named volume and the host path are the *same* file. Equal inodes
+mean one physical file; a copy would differ:
+
+```bash
+docker run --rm \
+  -v sync_sync_data:/volA:ro \
+  -v /var/lib/docker/volumes/sync_sync_data/_data:/volB:ro \
+  --entrypoint sh logseq-selfhost-sync:local -c '
+    stat -c "volA inode=%i dev=%d" /volA/index.sqlite
+    stat -c "volB inode=%i dev=%d" /volB/index.sqlite'
+```
+
+Recorded when this was verified:
+
+```
+volA inode=5277885 dev=2050
+volB inode=5277885 dev=2050
+```
+
+Content hashes matched on both sides as well:
+
+```
+6732c0f56f90455dcc064256b9a14c83  graphs/c378b2c5-.../db.sqlite
+2bd34e40172db7c5cb9c931e99537218  graphs/1971e3ef-.../db.sqlite
+efed2666c14e9ff84174ae0c14da2301  index.sqlite
+```
+
+### Why `ls` on that path fails
+
+`/var/lib/docker` is `root:root` mode `700`, so an ordinary user gets
+`Permission denied`. That is expected, not evidence of a missing volume.
+
+```bash
+# Reads fine, but never write here: new files become root-owned and the service
+# (UID 999) then fails with EACCES
+sudo ls -la /var/lib/docker/volumes/sync_sync_data/_data
+
+# Preferred: inspect through a container, no sudo and no ownership risk
+docker run --rm --user 0:0 -v sync_sync_data:/data \
+  --entrypoint sh logseq-selfhost-sync:local -c "ls -la /data"
+
+# Or through the running service
+docker exec logseq-selfhost-sync ls /app/data
+```
+
+### Consequences worth remembering
+
+- The data sits on the **host** side of `overlayfs`, not in the container layer,
+  so removing and recreating the container never touches it.
+- `docker compose down` keeps the volume. `docker compose down -v` and
+  `docker volume rm sync_sync_data` **destroy every graph**; neither appears in
+  any procedure in this guide.
+- `docker cp logseq-selfhost-sync:/app/data/.` in the backup procedure reads this
+  same host directory, so the backup is byte-equivalent to the path above.
+- Anything that copies the host path directly must preserve ownership `999:999`,
+  or the service will refuse to write.
 
 ## Inspecting data
 
