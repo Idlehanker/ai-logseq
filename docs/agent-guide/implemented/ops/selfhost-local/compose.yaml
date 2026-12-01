@@ -1,0 +1,68 @@
+# Compose equivalent of the running db-sync backend container.
+#
+# This file does NOT come from the deleted ~/logseq-selfhost clone. It was
+# reconstructed from the live container's inspected state, because that clone's
+# compose file described something else entirely: it pulled the GHCR image and
+# set read_only, cap_drop: [ALL] and no-new-privileges, none of which match what
+# actually runs here.
+#
+# Using `docker compose up` against THAT file would have replaced the working
+# service with a read-only container built from an upstream image.
+#
+# Validate before applying:
+#   docker compose -f compose.yaml config
+#
+# Apply (recreates the container, keeps the volume):
+#   docker compose -f compose.yaml up -d
+
+# Project name is load-bearing. Docker Compose names a named volume
+# "<project>_<volume-key>", so project "sync" plus volume key "sync_data"
+# resolves to the existing volume `sync_sync_data`. Any other project name would
+# create an EMPTY volume such as `logseq_sync_data` and the service would start
+# with no graphs.
+name: sync
+
+services:
+  sync:
+    # container_name is load-bearing: without it Compose names the container
+    # `sync-sync-1`, which would not match the name every runbook, backup script
+    # and muscle memory in this repo refers to.
+    container_name: logseq-selfhost-sync
+
+    image: logseq-selfhost-sync:local
+
+    # The image exists only in the local daemon; never try to pull it.
+    pull_policy: never
+
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:8787:8787"
+      - "100.102.229.82:8787:8787"
+
+    environment:
+      DB_SYNC_PORT: "8787"
+      DB_SYNC_DATA_DIR: /app/data
+      DB_SYNC_STORAGE_DRIVER: sqlite
+      DB_SYNC_ASSETS_DRIVER: filesystem
+      DB_SYNC_LOG_LEVEL: info
+      DB_SYNC_BASE_URL: http://100.102.229.82:8787
+      COGNITO_CLIENT_ID: 69cs1lgme7p8kbgld8n5kseii6
+      COGNITO_ISSUER: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_dtagLnju8
+      COGNITO_JWKS_URL: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_dtagLnju8/.well-known/jwks.json
+      GHCR_OWNER: yshalsager
+
+    volumes:
+      - sync_data:/app/data
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "2"
+
+volumes:
+  sync_data:
+    # Keep the volume Compose already created; dropping this would orphan
+    # 228 MB of graph data under a label-less volume.
+    name: sync_sync_data
