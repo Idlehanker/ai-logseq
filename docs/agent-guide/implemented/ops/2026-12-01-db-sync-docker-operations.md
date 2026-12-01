@@ -10,10 +10,53 @@ invocation; no orchestration stack is involved.
 | --- | --- |
 | Container name | `logseq-selfhost-sync` |
 | Image | `logseq-selfhost-sync:local` |
-| Image source | `~/logseq-selfhost/images/sync/Dockerfile.local` |
+| Dockerfile | `~/logseq-selfhost/images/sync/Dockerfile.local` |
+| **Build context** | **the Logseq git worktree, not `~/logseq-selfhost`** |
 | Data volume | `sync_sync_data` → `/app/data` |
 | Listen port | `8787` |
 | Log rotation | `max-size=20m`, `max-file=2` |
+
+### Where the served code actually lives
+
+`~/logseq-selfhost` is **only** a container definition. It does not contain the
+server code that the image runs. `Dockerfile.local` starts with `COPY . /src`,
+which copies the *build context root*, and the image then takes
+`/src/deps/db-sync/{package.json,pnpm-lock.yaml,node_modules,worker}` from it.
+
+The running image was built with the Logseq worktree as that context:
+
+```
+docker build -f images/sync/Dockerfile.local \
+  -t logseq-selfhost-sync:local \
+  /home/ficus/repo/db-logseq/.agents/worktrees/dsh-3e1aae2c-beda
+```
+
+So every code change that reaches the service comes from the worktree, never
+from `~/logseq-selfhost`. Confirm which build is deployed by comparing the
+adapter checksum instead of trusting timestamps:
+
+```bash
+# checksum inside the image
+docker run --rm --entrypoint sh logseq-selfhost-sync:local \
+  -c "sha256sum /app/worker/dist/node-adapter.js"
+
+# checksum of the build-context copy
+sha256sum /home/ficus/repo/db-logseq/.agents/worktrees/dsh-3e1aae2c-beda/deps/db-sync/worker/dist/node-adapter.js
+```
+
+Equal checksums mean the running image carries that worktree's code. When they
+differ, the image is stale and must be rebuilt with the commands below.
+
+### The compose file is not what runs here
+
+`~/logseq-selfhost/images/sync/docker-compose.yml` pulls
+`ghcr.io/${GHCR_OWNER}/logseq-selfhost-sync:${IMAGE_TAG}`, applies
+`read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges`. The container on
+this machine matches none of that: it uses the local `:local` image, carries no
+`com.docker.compose.*` labels, and runs with `ReadonlyRootfs=false` and an empty
+`CapDrop`. It was started with a direct `docker run`, so the compose file is
+reference material only — do not assume `docker compose up` reproduces this
+deployment.
 
 The container serves both the loopback and the Tailscale address:
 
