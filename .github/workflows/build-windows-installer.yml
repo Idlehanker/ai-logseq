@@ -123,6 +123,61 @@ jobs:
           path: static
           retention-days: 3
 
+  build-linux-deb:
+    runs-on: ubuntu-22.04
+    needs: [build-static]
+    steps:
+      # The deb payload also links @logseq/graph-lifecycle from ../deps.
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git-ref }}
+
+      - name: Download static payload
+        uses: actions/download-artifact@v4
+        with:
+          name: static
+          path: static
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Install desktop packaging dependencies
+        working-directory: ./static
+        run: pnpm install --ignore-workspace --no-frozen-lockfile
+
+      - name: Build deb package
+        working-directory: ./static
+        run: pnpm exec electron-builder --config ../resources/electron-builder.yml --linux deb --publish never
+
+      - name: Verify deb exists
+        working-directory: ./static
+        run: |
+          ls -la dist/*.deb
+          test -n "$(ls dist/*.deb 2>/dev/null)" || { echo "no deb produced" >&2; exit 1; }
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: logseq-linux-deb
+          path: static/dist/*.deb
+
+      - name: Publish deb to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release-tag }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --title "$TAG" --notes "Linux and Windows desktop packages for $TAG." --prerelease
+          for f in static/dist/*.deb; do gh release upload "$TAG" "$f" --clobber; done
+
   build-windows:
     runs-on: windows-latest
     needs: [build-static]
