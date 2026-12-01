@@ -17,7 +17,7 @@ on:
       release-tag:
         description: "Release tag to upload artifacts to (created if missing)"
         required: true
-        default: "v2.0.3-patch"
+        default: "v2.0.4-patch"
 
 permissions:
   contents: write

@@ -94,6 +94,25 @@
   [_key]
   nil-snapshot-value)
 
+(defn use-block-status
+  "Subscription status of a block snapshot: `:ready`, `:loading`, `:missing` or
+  `:error`.
+
+  Exists so a row can decide whether to render based on its own snapshot
+  without reading the store imperatively during a parent's render. A plain
+  `subs/block-snapshot` read is not reactive, so a caller that wants to react
+  to a block settling has to re-subscribe here instead of polling."
+  [block-uuid]
+  (let [key (use-graph-key block-uuid)
+        block-uuid (second key)
+        subscribe (react/useCallback
+                   (fn [listener] (subs/subscribe-block! block-uuid listener))
+                   #js [block-uuid])
+        get-snapshot (react/useCallback
+                      (fn [] (subs/block-snapshot block-uuid))
+                      #js [block-uuid])]
+    (:status (react/useSyncExternalStore subscribe get-snapshot get-snapshot))))
+
 (defn use-block
   [block-uuid]
   (use-external-store subs/subscribe-block! subs/block-snapshot block-uuid))
