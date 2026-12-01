@@ -91,6 +91,45 @@ docker compose -f compose.yaml config   # inspect the resolved configuration
 docker compose -f compose.yaml up -d    # recreate from this file
 ```
 
+### One-time migration: `up -d` fails against the existing container
+
+The running container was created by `docker run`, so it carries no
+`com.docker.compose.*` labels. Compose therefore does not recognise it as part
+of the project and tries to create a container with the same
+`container_name`, which fails:
+
+```
+Error when allocating new name: Conflict. The container name
+"/logseq-selfhost-sync" is already in use
+```
+
+`docker compose ps` shows nothing, confirming Compose sees an empty project.
+Migrate once, accepting a short service interruption:
+
+```bash
+docker rm -f logseq-selfhost-sync      # volume is untouched
+docker compose -f compose.yaml up -d
+```
+
+After that the container carries project labels and later `up -d` calls roll it
+normally. Reverting to flags means removing the container again and using the
+`docker run` command from
+[`../2026-12-01-db-sync-docker-operations.md`](../2026-12-01-db-sync-docker-operations.md).
+
+### How this file was verified
+
+Applying it to the live container was not safe to test directly, so the
+configuration was validated against an isolated copy: same body with project
+`synctest`, container `logseq-sync-verify`, ports `18787`, and the volume mounted
+read-only so production data could not be written.
+
+That instance returned `{"ok":true}`, listed both production graphs
+(`1971e3ef…`, `c378b2c5…`) from the existing volume, and matched the production
+container on all of: image, restart policy, log rotation, `read_only`, the full
+13-key environment set including values, volume name and mount target.
+
+The production container and volume hashes were unchanged afterwards.
+
 To go back to the flag-based form, use the `docker run` command in
 [`../2026-12-01-db-sync-docker-operations.md`](../2026-12-01-db-sync-docker-operations.md).
 
