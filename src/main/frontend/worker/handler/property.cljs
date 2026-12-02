@@ -78,6 +78,36 @@
       true
       (map class->map))))
 
+(defn get-matching-classes
+  "Classes whose title matches `q`, cheapest-first.
+
+  `get-all-classes` materializes every class in the graph, which on a large
+  graph means thousands of entity->map conversions on every keystroke. Search
+  the FTS index instead and only materialize the hits. `candidate-ids` is
+  supplied by the caller as the ordered FTS result so this function never
+  touches the unfiltered class set.
+
+  Filters mirror `get-all-classes` so callers can swap between them."
+  [db candidate-ids {:keys [except-root-class? except-private-tags? except-extends-hidden-tags?]
+                     :or {except-root-class? false
+                          except-private-tags? true
+                          except-extends-hidden-tags? false}}]
+  (let [classes (->> candidate-ids
+                     (keep (fn [id]
+                             (some-> (d/entity db [:block/uuid id]))))
+                     (filter ldb/class?)
+                     (remove ldb/recycled?)
+                     (remove (fn [class]
+                               (and except-private-tags?
+                                    (contains? ldb/private-tags (:db/ident class)))))
+                     (remove (fn [class]
+                               (and except-extends-hidden-tags?
+                                    (contains? ldb/extends-hidden-tags (:db/ident class)))))
+                     (remove (fn [class]
+                               (and except-root-class?
+                                    (= :logseq.class/Root (:db/ident class))))))]
+    (mapv class->map classes)))
+
 (defn class-extends-children-tree
   ([db class-id]
    (class-extends-children-tree db class-id #{}))

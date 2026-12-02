@@ -1765,32 +1765,35 @@
       (into [] (remove (comp #{:logseq.class/Card :logseq.class/Cards} :db/ident)) classes))))
 
 (defn get-matched-classes
-  "Return matched classes except the root tag.
+  "Return classes matching `q`, resolved from the search index.
 
-  Alias titles are searchable, but the chosen item is always the source class
-  so `#<alias>` tags the tag, not the alias page."
+  Only matched classes are materialized. The previous implementation loaded
+  every class in the graph and scored all of them on each keystroke, which
+  blocked typing on a graph with thousands of classes.
+
+  Alias titles are searchable through the same index, but the chosen item is
+  always the source class, so `#<alias>` tags the tag rather than the alias."
   [q]
   (let [repo (state/get-current-repo)
         editing-block (state/get-edit-block)
         non-page-block? (and editing-block (not (entity/page? editing-block)))]
-    (p/let [all-classes (db-async/<get-all-classes repo {:except-root-class? true})
-            private-classes (when non-page-block?
-                              (db-async/<get-all-classes repo
-                                                         {:except-root-class? true
-                                                          :except-private-tags? false}))]
-      (let [page-class (some #(when (= :logseq.class/Page (:db/ident %)) %) private-classes)
-            all-classes (cond-> all-classes
-                          (and non-page-block? page-class)
-                          (conj page-class))
-            choices (mapcat (fn [class]
-                              (concat [(class-search-choice class)]
-                                      (keep #(class-alias-search-choice class %)
-                                            (:block/alias class))))
-                            (classes-for-tag-completion repo all-classes))]
-        (->> (search/fuzzy-search choices q {:extract-fn class-search-text
-                                           :limit (count choices)})
-             (common-util/distinct-by :db/id)
-             (take 20))))))
+    (p/let [matched (db-async/<search-classes repo q 20)
+            page-class (when non-page-block?
+                         (some->> (db-async/<get-all-classes repo
+                                                            {:except-root-class? true
+                                                             :except-private-tags? false})
+                                  (some #(when (= :logseq.class/Page (:db/ident %)) %))))
+            classes (classes-for-tag-completion
+                     repo (cond-> matched
+                            page-class (conj page-class)))]
+      (->> (mapcat (fn [class]
+                     (concat [(class-search-choice class)]
+                             (keep #(class-alias-search-choice class %)
+                                   (:block/alias class))))
+                   classes)
+           (search/fuzzy-search q {:extract-fn class-search-text :limit 20})
+           (common-util/distinct-by :db/id)
+           (take 20)))))
 
 (defn <get-matched-blocks
   "Return matched blocks, optionally including public built-ins"

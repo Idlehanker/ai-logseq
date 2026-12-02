@@ -207,11 +207,11 @@
 (defn- search-pages
   [q db-tag? set-matched-pages! set-exact-page!]
   (if (string/blank? q)
-    (when db-tag?
-      (p/let [repo (state/get-current-repo)
-              classes (db-async/<get-all-classes repo {:except-root-class? true})]
-        (set-exact-page! nil)
-        (set-matched-pages! (editor-handler/classes-for-tag-completion repo classes))))
+    ;; A bare `#` used to load every class in the graph just to show nothing in
+    ;; particular. Show no suggestions until there is something to match.
+    (do
+      (set-exact-page! nil)
+      (set-matched-pages! nil))
     (p/let [block (db-async/<get-block (state/get-current-repo) q {:children? false})
             result (if db-tag?
                      (p/let [classes (editor-handler/get-matched-classes q)]

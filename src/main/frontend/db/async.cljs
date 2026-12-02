@@ -200,6 +200,14 @@
   [graph opts]
   (<invoke-db-worker :thread-api/get-all-classes graph opts))
 
+(defn <search-classes
+  "Classes matching `q`, resolved in the worker from the search index.
+
+  Returns only matched classes; the full class set is never sent across the
+  worker boundary."
+  [graph q limit]
+  (<invoke-db-worker :thread-api/search-classes graph q limit))
+
 (defn <get-structured-children
   [graph class-id]
   (<invoke-db-worker :thread-api/get-structured-children graph class-id))

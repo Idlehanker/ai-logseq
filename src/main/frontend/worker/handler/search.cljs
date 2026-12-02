@@ -5,6 +5,7 @@
    [clojure.string :as string]
    [datascript.core :as d]
    [frontend.common.thread-api :refer [def-thread-api]]
+   [frontend.worker.handler.property :as property-handler]
    [frontend.worker.platform :as platform]
    [frontend.worker.search :as search]
    [frontend.worker.state :as worker-state]
@@ -287,6 +288,52 @@
                                                                :error error})
                      (search-blocks repo q option))))
       (p/resolved (search-blocks repo q option)))))
+
+(defonce ^:private *class-search-cache
+  ;; repo -> {:tx tx-id :q query :result ids}
+  ;; Tag completion runs on every keystroke. The class list is large (thousands
+  ;; on a mature graph) so the FTS hit list is memoized per (repo, graph state,
+  ;; query). Keying on the datascript tx id means any commit invalidates it
+  ;; without a separate subscription.
+  (atom {}))
+
+(defn- class-search-cache-get
+  [repo tx q]
+  (let [entry (get @*class-search-cache repo)]
+    (when (and (= (:tx entry) tx) (= (:q entry) q))
+      (:result entry))))
+
+(defn- class-search-cache-put!
+  [repo tx q result]
+  (swap! *class-search-cache assoc repo {:tx tx :q q :result result})
+  result)
+
+(defn search-classes
+  "Classes whose title matches `q`, resolved from the search index.
+
+  Returns at most `limit` classes as `class->map` maps, ordered by the FTS
+  ranking. Only the matched rows are materialized; the full class set is never
+  built."
+  [repo q limit]
+  (let [conn (worker-state/get-datascript-conn repo)
+        db @conn
+        tx (:max-tx db)
+        cached (class-search-cache-get repo tx q)]
+    (if cached
+      (take limit cached)
+      (let [hits (search-blocks repo q {:limit limit
+                                        :search-limit limit
+                                        :enable-snippet? false
+                                        :built-in? false})
+            ids (->> hits (keep :block/uuid) vec)
+            classes (property-handler/get-matching-classes
+                     db ids {:except-root-class? true})]
+        (class-search-cache-put! repo tx q classes)
+        (take limit classes)))))
+
+(def-thread-api :thread-api/search-classes
+  [repo q limit]
+  (search-classes repo q (or limit 20)))
 
 (def-thread-api :thread-api/search-blocks
   [repo q option]
