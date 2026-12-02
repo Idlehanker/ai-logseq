@@ -1778,11 +1778,13 @@
         editing-block (state/get-edit-block)
         non-page-block? (and editing-block (not (entity/page? editing-block)))]
     (p/let [matched (db-async/<search-classes repo q 20)
+            ;; Resolve the page class through the same indexed path instead of
+            ;; loading every class; `some->>` over the async result would test a
+            ;; promise rather than the resolved sequence.
             page-class (when non-page-block?
-                         (some->> (db-async/<get-all-classes repo
-                                                            {:except-root-class? true
-                                                             :except-private-tags? false})
-                                  (some #(when (= :logseq.class/Page (:db/ident %)) %))))
+                         (p/let [page-matches (db-async/<search-classes repo "Page" 20)]
+                           (some (fn [c] (when (= :logseq.class/Page (:db/ident c)) c))
+                                 page-matches)))
             classes (classes-for-tag-completion
                      repo (cond-> matched
                             page-class (conj page-class)))]
@@ -1790,7 +1792,8 @@
                               (concat [(class-search-choice class)]
                                       (keep #(class-alias-search-choice class %)
                                             (:block/alias class))))
-                            classes)]
+                            classes)
+            choices (vec choices)]
         (->> (search/fuzzy-search choices q {:extract-fn class-search-text
                                              :limit (count choices)})
              (common-util/distinct-by :db/id)
