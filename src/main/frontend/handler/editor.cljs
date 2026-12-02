@@ -1786,14 +1786,15 @@
             classes (classes-for-tag-completion
                      repo (cond-> matched
                             page-class (conj page-class)))]
-      (->> (mapcat (fn [class]
-                     (concat [(class-search-choice class)]
-                             (keep #(class-alias-search-choice class %)
-                                   (:block/alias class))))
-                   classes)
-           (search/fuzzy-search q {:extract-fn class-search-text :limit 20})
-           (common-util/distinct-by :db/id)
-           (take 20)))))
+      (let [choices (mapcat (fn [class]
+                              (concat [(class-search-choice class)]
+                                      (keep #(class-alias-search-choice class %)
+                                            (:block/alias class))))
+                            classes)]
+        (->> (search/fuzzy-search choices q {:extract-fn class-search-text
+                                             :limit (count choices)})
+             (common-util/distinct-by :db/id)
+             (take 20))))))
 
 (defn <get-matched-blocks
   "Return matched blocks, optionally including public built-ins"
